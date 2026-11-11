@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Click the visible Select control beside the exact partition name, including link-style controls.
+- Preserve the selected upload while capturing its proof and reselect it if the file list refreshes.
+
 ## 1.0.0
 
 - Initial versioned Python and Windows releases.
