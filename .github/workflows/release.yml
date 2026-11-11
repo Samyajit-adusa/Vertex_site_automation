@@ -24,7 +24,7 @@ jobs:
           if ($env:REPOSITORY_PRIVATE -ne "true") { throw "Releases require an approved private repository." }
           git merge-base --is-ancestor HEAD origin/main
           if ($LASTEXITCODE -ne 0) { throw "Release tags must point to a commit on main." }
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
           architecture: x64
