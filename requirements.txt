@@ -1,0 +1,13 @@
+playwright==1.63.0
+python-dotenv==1.2.3
+customtkinter==6.0.0
+pillow==13.0.0
+openpyxl==3.1.5
+keyring==25.7.0
+pandas==3.0.6
+fastapi==0.142.2
+pydantic==2.13.5
+uvicorn==0.54.0
+httpx==0.28.1
+pytest==9.1.1
+certifi>=2026.10.18

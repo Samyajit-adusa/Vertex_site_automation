@@ -1,0 +1,62 @@
+{
+  "master_dir": "../data/masters",
+  "output_dir": "../artifacts/generator_output",
+  "log_dir": "../artifacts/generator_logs",
+  "legacies": [
+    "Ahold",
+    "Delhaize"
+  ],
+  "product_class_code": {
+    "pattern": "^\\d{6}$",
+    "require_in_atc_matrix": false,
+    "max_codes_per_request": 50
+  },
+  "document_date": {
+    "api_format": "%Y-%m-%d",
+    "allow_future": false,
+    "max_days_in_past": null
+  },
+  "sheets": {
+    "base_template": "BCI Template",
+    "atc_matrix": "ATC Matrix"
+  },
+  "atc_columns": {
+    "code": "ATC #",
+    "description": "ATC  Description - Drop Down Boxes"
+  },
+  "template": {
+    "sheet_name": "BCI Template",
+    "columns": [
+      "Message Type",
+      "Transaction Type",
+      "Company Code",
+      "Division Code",
+      "Document Date",
+      "Document Number",
+      "Line Item Number",
+      "Destination Location Code",
+      "Product Class Code",
+      "Quantity",
+      "Unit Of Measure",
+      "Extended Price"
+    ],
+    "dynamic_columns": {
+      "document_date": "Document Date",
+      "product_class_code": "Product Class Code"
+    },
+    "derived_columns": {
+      "document_number": "Document Number",
+      "location_code": "Destination Location Code"
+    },
+    "document_number_pattern": "{location_code}-{product_class_code}",
+    "excel_date_format": "mm-dd-yy",
+    "duplicate_document_numbers": "warn"
+  },
+  "output": {
+    "combine_legacies": false,
+    "subfolder": "{document_date}",
+    "file_name_combined": "ATC_{product_class_code}_{description}_BCI.xlsx",
+    "file_name": "ATC_{product_class_code}_{description}_BCI_{legacy}.xlsx",
+    "on_existing": "replace_if_changed"
+  }
+}

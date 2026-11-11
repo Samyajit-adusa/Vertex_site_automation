@@ -1,0 +1,5 @@
+-r requirements.txt
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
+bandit==1.9.4
+pip-audit==2.10.1
