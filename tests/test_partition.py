@@ -31,8 +31,9 @@ HOME_PAGE = """
   document.querySelector("[aria-label=search]").onclick = () => { render(); document.getElementById("dialog").hidden = false; };
   document.querySelector("[aria-label=Close]").onclick = () => { document.getElementById("dialog").hidden = true; };
   document.querySelector(".cards").onclick = event => {
-    const name = event.target.dataset.name;
+    const name = event.target.closest("[data-name]")?.dataset.name;
     if (!name) return;
+    event.preventDefault();
     window.selections += 1;
     document.getElementById("dialog").hidden = true;
     setTimeout(() => { document.getElementById("current").textContent = name; }, 200);
@@ -61,6 +62,36 @@ def page(browser):
 def test_selects_requested_partition(page, partition):
     vertex.select_partition(page, partition)
     assert page.locator("#current").text_content() == partition
+    assert page.evaluate("window.selections") == 1
+
+
+@pytest.mark.parametrize("partition", ["test", "sandbox", "admin"])
+@pytest.mark.parametrize("control", [
+    '<a href="#" data-name="${name}"><span>Select</span></a>',
+    '<span tabindex="0" data-name="${name}">Select</span>',
+    '<button data-name="${name}"><span>Select</span></button>',
+    '<input type="button" data-name="${name}" value="Select">',
+], ids=["link", "text-control", "nested-button", "input-button"])
+def test_selects_control_beside_requested_partition(page, partition, control):
+    page.goto("about:blank")
+    page.set_content(HOME_PAGE.replace('<button data-name="${name}">Select</button>', control))
+    vertex.select_partition(page, partition)
+    assert page.locator("#current").text_content() == partition
+    assert page.evaluate("window.selections") == 1
+
+
+def test_hidden_partition_labels_and_select_controls_are_ignored(page):
+    markup = HOME_PAGE.replace(
+        '<div class="card"><span>${name}</span>',
+        '<div class="card"><span hidden>${name}</span><section><strong>${name}</strong></section>',
+    ).replace(
+        '<button data-name="${name}">Select</button>',
+        '<button hidden>Select</button><a href="#" data-name="${name}"><span>Select</span></a>',
+    )
+    page.goto("about:blank")
+    page.set_content(markup)
+    vertex.select_partition(page, "test")
+    assert page.locator("#current").text_content() == "test"
     assert page.evaluate("window.selections") == 1
 
 

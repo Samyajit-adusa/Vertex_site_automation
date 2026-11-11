@@ -169,7 +169,7 @@ def select_partition(page, partition):
         field.click(timeout=30000)
     dialog.wait_for(state="visible", timeout=30000)
 
-    name = dialog.get_by_text(partition, exact=True)
+    name = dialog.get_by_text(partition, exact=True).filter(visible=True)
     if not name.count():
         available = " ".join(dialog.inner_text().replace("Select a Partition", "").split())
         try:
@@ -177,11 +177,12 @@ def select_partition(page, partition):
         except PlaywrightError:
             page.keyboard.press("Escape")
         raise RuntimeError(f"Vertex partition '{partition}' is not available. Dialog shows: {available}")
-    # Deepest element holding both the partition name and its own Select button is that partition's card.
-    # Inner `has` locators are matched relative to each candidate, so build them from `page`.
-    card = dialog.locator("*").filter(has=page.get_by_text(partition, exact=True)).filter(
-        has=page.get_by_role("button", name="Select", exact=True)).last
-    card.get_by_role("button", name="Select", exact=True).click(timeout=30000)
+    # Find the adjacent action from the name, without requiring Select to have a button role.
+    card = name.locator(
+        "xpath=ancestor::*[.//*[normalize-space(.)='Select' or normalize-space(.)='Current' "
+        "or (self::input and @value='Select')]][1]"
+    )
+    card.get_by_text("Select", exact=True).filter(visible=True).click(timeout=30000)
     dialog.wait_for(state="hidden", timeout=60000)
     expect(partition_field(page).get_by_text(partition, exact=True)).to_be_visible(timeout=60000)
     menu_item(page, "System").wait_for(state="visible", timeout=60000)
@@ -253,7 +254,11 @@ def select_uploaded_file(page, file_path):
 def save_selected_file(page, file_path):
     dialog = page.locator(".ant-modal:visible").last
     row = dialog.locator("tbody tr", has=page.get_by_text(file_path.name, exact=True))
-    expect(row.get_by_role("radio")).to_be_checked()
+    radio = row.get_by_role("radio")
+    if not radio.is_checked():
+        logger.warning("Uploaded file selection was lost before saving; selecting %s again.", file_path.name)
+        radio.check()
+    expect(radio).to_be_checked()
     dialog.get_by_role("button", name="Save", exact=True).click()
     dialog.wait_for(state="hidden", timeout=30000)
     field = page.locator(".ant-form-item", has_text="Input File Name")
@@ -452,14 +457,6 @@ def click_next_button(page):
 
 def capture_upload_proof(page, file_path, screenshot_dir=None):
     dialog = page.locator(".ant-modal").last
-
-    # The list is paginated, so sort newest-first to bring the fresh upload onto page one.
-    header = dialog.locator("th", has_text="Date Modified")
-    for _ in range(3):
-        if header.get_attribute("aria-sort") == "descending":
-            break
-        header.click()
-        page.wait_for_load_state("networkidle")
 
     row = dialog.locator("tbody tr", has=page.get_by_text(file_path.name, exact=True))
     try:

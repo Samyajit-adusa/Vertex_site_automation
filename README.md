@@ -41,7 +41,8 @@ verification. This release was tested with Python 3.14 on Windows x64.
    entering your username and password. Use a test/non-production site for demos.
    Choose the **Partition** to work in (default **test**; also dev, sandbox,
    admin). After login the automation switches to it from the home page before
-   opening the Batch Client Interface. **Save site** remembers the URL and partition.
+   opening the Batch Client Interface, clicking **Select** beside the chosen
+   partition when a switch is needed. **Save site** remembers the URL and partition.
 2. Leave **Remember login** off on shared machines. When enabled, login details
    are stored using Windows Credential Manager, not a text file.
 3. Enter six-digit product class codes, separated by commas, and choose the
