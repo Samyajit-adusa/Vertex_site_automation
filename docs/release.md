@@ -131,8 +131,10 @@ approved execution path or proxy; do not bypass execution policy or TLS checks.
 Use a short checkout path (for example `C:\src\vertex`) if Windows long-path
 support is disabled; Chromium contains deeply nested runtime files.
 Builds use a fresh, uniquely named staging directory under `build`, never an old
-application folder under `dist`. Chromium is downloaded into that fresh directory,
-not copied from a previously used cache that may contain debug logs or local data.
+application folder under `dist`. Before testing, Chromium is installed into the
+normal Playwright browser cache. A separate fresh copy is downloaded into the
+staging directory for the bundle, not copied from a previously used cache that
+may contain debug logs or local data.
 The old `-SkipBuild` option was removed to
 prevent packaging stale executables or run data.
 

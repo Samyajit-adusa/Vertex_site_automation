@@ -11,6 +11,8 @@ try {
     if (Test-Path $Output) { throw "Release output already exists: $Output. Archive it elsewhere before rebuilding." }
     & $Python scripts\release.py check
     if ($LASTEXITCODE -ne 0) { throw "Tracked-file policy check failed." }
+    & $Python -m playwright install chromium
+    if ($LASTEXITCODE -ne 0) { throw "Test browser installation failed." }
     & $Python -m pytest -q
     if ($LASTEXITCODE -ne 0) { throw "Tests failed; release stopped." }
     & $Python -m pip check

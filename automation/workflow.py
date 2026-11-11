@@ -175,7 +175,7 @@ def generate_upload_files(codes, document_date, config_path, run_dir):
 
 
 def process_uploads(files, results_dir, manifest, headless, portal_options, parallel=False, runner=None,
-                    credentials=None, vertex_url=None):
+                    credentials=None, vertex_url=None, partition=None):
     runner = runner or vertex.run_workflow
     manifest_path = results_dir / "manifest.json"
     entries = [{"input": str(path), "status": "PENDING", "directory": str(results_dir / path.stem)} for path in files]
@@ -194,7 +194,7 @@ def process_uploads(files, results_dir, manifest, headless, portal_options, para
         vertex.logger.info("Processing file %s/%s: %s", index + 1, len(files), csv_path.name)
         proof = runner(csv_path, headless=headless, pause_before_close=False,
                        portal_options=dict(portal_options), output_dir=destination, credentials=credentials,
-                       vertex_url=vertex_url)
+                       vertex_url=vertex_url, partition=partition)
         outputs = []
         for name in ("txt", "excel"):
             folder = destination / name
@@ -273,7 +273,7 @@ def sharepoint_upload_groups(manifest, config_path=GENERATOR_CONFIG):
     return groups
 
 
-def run_master(codes, document_date=None, config_path=None, generate_only=False, headless=vertex.HEADLESS, portal_options=None, parallel=False, compare=True, sharepoint=True, credentials=None, vertex_url=None):
+def run_master(codes, document_date=None, config_path=None, generate_only=False, headless=vertex.HEADLESS, portal_options=None, parallel=False, compare=True, sharepoint=True, credentials=None, vertex_url=None, partition=None):
     vertex.setup_logging()
     portal_options = vertex.validate_portal_options(portal_options) if portal_options is not None else vertex.load_portal_options()
     sharepoint_timestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
@@ -287,10 +287,11 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
     if not credentials[0] or not credentials[1]:
         raise RuntimeError(vertex.LOGIN_REQUIRED)
     vertex_url = vertex.validate_vertex_url(vertex_url) if vertex_url else vertex.load_vertex_url()
+    partition = vertex.validate_partition(partition) if partition else vertex.load_partition()
     results_dir = vertex.DOWNLOAD_DIR / "master_latest"
     vertex.reset_dir(results_dir)
     manifest = {"generation_manifest": str(run_dir / "generation.json"), "vertex_url": vertex_url,
-                "portal_options": portal_options, "parallel": parallel}
+                "partition": partition, "portal_options": portal_options, "parallel": parallel}
     if not sharepoint:
         manifest["sharepoint"] = {"status": "SKIPPED", "files": []}
         vertex.logger.info("SharePoint disabled; inputs, outputs, and comparison results will remain local.")
@@ -308,7 +309,7 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
             (results_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             raise RuntimeError(f"SharePoint input upload failed: {detail} Local files preserved. See {results_dir / 'manifest.json'}") from None
     process_uploads(files, results_dir, manifest, headless, portal_options, parallel, credentials=credentials,
-                    vertex_url=vertex_url)
+                    vertex_url=vertex_url, partition=partition)
     if compare:
         compare_results(results_dir, manifest)
     else:
@@ -437,35 +438,44 @@ def launch_gui(args):
                 self.vertex_url = ctk.StringVar(value=vertex.load_vertex_url())
             except RuntimeError:
                 self.vertex_url = ctk.StringVar(value=vertex.DEFAULT_VERTEX_URL)
+            try:
+                saved_partition = vertex.load_partition()
+            except RuntimeError:
+                saved_partition = vertex.DEFAULT_PARTITION
+            self.partition = ctk.StringVar(value=getattr(args, "partition", None) or saved_partition)
             ctk.CTkLabel(login_tab, text="Vertex site URL").grid(row=0, column=0, padx=12, pady=12, sticky="w")
             url_controls = ctk.CTkFrame(login_tab, fg_color="transparent")
             url_controls.grid(row=0, column=1, padx=12, pady=12, sticky="ew")
             url_controls.grid_columnconfigure(0, weight=1)
             url_entry = ctk.CTkEntry(url_controls, textvariable=self.vertex_url)
             url_entry.grid(row=0, column=0, sticky="ew")
-            save_url = ctk.CTkButton(url_controls, text="Save URL", width=90, command=self.save_url)
+            save_url = ctk.CTkButton(url_controls, text="Save site", width=90, command=self.save_url)
             save_url.grid(row=0, column=1, padx=(8, 0))
-            ctk.CTkLabel(login_tab, text="Vertex username").grid(row=1, column=0, padx=12, pady=12, sticky="w")
+            ctk.CTkLabel(login_tab, text="Vertex partition").grid(row=1, column=0, padx=12, pady=12, sticky="w")
+            partition_menu = ctk.CTkComboBox(login_tab, variable=self.partition,
+                                             values=list(vertex.PARTITION_CHOICES))
+            partition_menu.grid(row=1, column=1, padx=12, pady=12, sticky="w")
+            ctk.CTkLabel(login_tab, text="Vertex username").grid(row=2, column=0, padx=12, pady=12, sticky="w")
             username_entry = ctk.CTkEntry(login_tab, textvariable=self.vertex_username)
-            username_entry.grid(row=1, column=1, padx=12, pady=12, sticky="ew")
-            ctk.CTkLabel(login_tab, text="Vertex password").grid(row=2, column=0, padx=12, pady=12, sticky="w")
+            username_entry.grid(row=2, column=1, padx=12, pady=12, sticky="ew")
+            ctk.CTkLabel(login_tab, text="Vertex password").grid(row=3, column=0, padx=12, pady=12, sticky="w")
             self.password_entry = ctk.CTkEntry(login_tab, show="\u2022",
                                                placeholder_text="Leave blank to use the saved password")
-            self.password_entry.grid(row=2, column=1, padx=12, pady=12, sticky="ew")
+            self.password_entry.grid(row=3, column=1, padx=12, pady=12, sticky="ew")
             remember_switch = ctk.CTkSwitch(login_tab, text="Remember in Windows Credential Manager",
                                             variable=self.remember_login)
-            remember_switch.grid(row=3, column=0, columnspan=2, padx=12, pady=12, sticky="w")
+            remember_switch.grid(row=4, column=0, columnspan=2, padx=12, pady=12, sticky="w")
             login_actions = ctk.CTkFrame(login_tab, fg_color="transparent")
-            login_actions.grid(row=4, column=0, columnspan=2, padx=12, pady=12, sticky="w")
+            login_actions.grid(row=5, column=0, columnspan=2, padx=12, pady=12, sticky="w")
             save_login = ctk.CTkButton(login_actions, text="Save credentials", command=self.save_login)
             save_login.pack(side="left", padx=(0, 8))
             forget_login = ctk.CTkButton(login_actions, text="Forget saved credentials", fg_color="gray40",
                                          command=self.forget_login)
             forget_login.pack(side="left")
             ctk.CTkLabel(login_tab, textvariable=self.login_status).grid(
-                row=5, column=0, columnspan=2, padx=12, pady=12, sticky="w")
-            self.credential_controls = [url_entry, save_url, username_entry, self.password_entry, remember_switch,
-                                        save_login, forget_login]
+                row=6, column=0, columnspan=2, padx=12, pady=12, sticky="w")
+            self.credential_controls = [url_entry, save_url, partition_menu, username_entry, self.password_entry,
+                                        remember_switch, save_login, forget_login]
             self.refresh_login_status()
             screenshot = self.tabs.add("Screenshot")
             self.logs = ctk.CTkTextbox(logs, state="disabled", wrap="word", font=("Consolas", 12))
@@ -520,16 +530,17 @@ def launch_gui(args):
             if not options[3]:
                 try:
                     vertex_url = vertex.validate_vertex_url(self.vertex_url.get())
+                    partition = vertex.validate_partition(self.partition.get())
                 except ValueError as error:
                     self.log(f"ERROR: {error}")
                     self.tabs.set("Vertex Login")
                     if self.popups.get():
-                        messagebox.showerror("Invalid Vertex URL", str(error), parent=self)
+                        messagebox.showerror("Invalid Vertex site", str(error), parent=self)
                     return
                 credentials = self.collect_credentials()
                 if credentials is None:
                     return
-                options += (credentials, vertex_url)
+                options += (credentials, vertex_url, partition)
                 try:
                     settings = load_settings(options[2])
                     legacies = settings.raw["legacies"]
@@ -538,7 +549,7 @@ def launch_gui(args):
                     mode = "combined legacy file" if combined else "separate files for " + ", ".join(legacies)
                     execution = "with up to two concurrent workers" if options[6] else "in sequence"
                     plan = f"{count} files will be processed once, {execution} ({mode})."
-                    plan += f"\n\nVertex site: {vertex_url}\nVertex account: {credentials[0]}"
+                    plan += f"\n\nVertex site: {vertex_url}\nVertex partition: {partition}\nVertex account: {credentials[0]}"
                     plan += "\n\nPortal options:\n" + "\n".join(options[5].values())
                     plan += "\n\nSharePoint: " + ("Enabled" if options[8] else "Skipped (local files only)")
                     self.log(plan)
@@ -549,9 +560,9 @@ def launch_gui(args):
                     return
                 self.persist_login(*credentials)
                 try:
-                    vertex.save_vertex_url(vertex_url)
-                except OSError as error:
-                    self.log(f"WARNING: Could not save the Vertex URL: {error}")
+                    vertex.save_vertex_settings(vertex_url, partition)
+                except (OSError, RuntimeError) as error:
+                    self.log(f"WARNING: Could not save the Vertex site settings: {error}")
             try:
                 vertex.save_portal_options(options[5])
             except (OSError, RuntimeError) as error:
@@ -631,9 +642,11 @@ def launch_gui(args):
 
         def save_url(self):
             try:
-                self.vertex_url.set(vertex.save_vertex_url(self.vertex_url.get()))
-                self.log(f"Vertex URL saved: {self.vertex_url.get()}")
-            except (ValueError, OSError) as error:
+                settings = vertex.save_vertex_settings(self.vertex_url.get(), self.partition.get())
+                self.vertex_url.set(settings["url"])
+                self.partition.set(settings["partition"])
+                self.log(f"Vertex site saved: {settings['url']} (partition: {settings['partition']})")
+            except (ValueError, OSError, RuntimeError) as error:
                 self.log(f"ERROR: {error}")
 
         def collect_credentials(self):
@@ -716,6 +729,7 @@ def main():
     dates.add_argument("--month-start", action="store_true", help="Use the first day of the current month")
     parser.add_argument("--config", type=Path, default=GENERATOR_CONFIG)
     parser.add_argument("--generate-only", action="store_true", help="Generate CSVs without contacting Vertex")
+    parser.add_argument("--partition", help="Vertex partition to select after login (default: saved setting, else test)")
     browser = parser.add_mutually_exclusive_group()
     browser.add_argument("--headless", dest="headless", action="store_true")
     browser.add_argument("--show-browser", dest="headless", action="store_false")
@@ -730,7 +744,8 @@ def main():
     try:
         document_date = resolve_date_choice("Custom" if args.date else "Month start" if args.month_start else "Today", args.date)
         run_master(args.codes, document_date, args.config, args.generate_only, args.headless,
-                   parallel=args.parallel, compare=not args.skip_comparison, sharepoint=not args.skip_sharepoint)
+                   parallel=args.parallel, compare=not args.skip_comparison, sharepoint=not args.skip_sharepoint,
+                   partition=args.partition)
     except Exception as error:
         vertex.logger.error("Master workflow failed: %s", error)
         sys.exit(1)

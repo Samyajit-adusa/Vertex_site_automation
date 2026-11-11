@@ -39,6 +39,9 @@ verification. This release was tested with Python 3.14 on Windows x64.
 
 1. Open **Vertex Login**. Verify the HTTPS site URL with your administrator before
    entering your username and password. Use a test/non-production site for demos.
+   Choose the **Partition** to work in (default **test**; also dev, sandbox,
+   admin). After login the automation switches to it from the home page before
+   opening the Batch Client Interface. **Save site** remembers the URL and partition.
 2. Leave **Remember login** off on shared machines. When enabled, login details
    are stored using Windows Credential Manager, not a text file.
 3. Enter six-digit product class codes, separated by commas, and choose the
@@ -76,6 +79,7 @@ authorized support staff. Do not send passwords, `.env`, or browser profiles.
 | --- | --- |
 | SharePoint authentication fails | Turn **Use SharePoint** off and restart the run. Do not replace the revoked secret yourself. |
 | Vertex login fails | Verify the approved URL, account access, VPN, and credentials. Follow company SSO/MFA policy; do not try to bypass it. |
+| Partition is not available | The error lists the partitions shown to your account. Pick one of those or ask your Vertex administrator for access. |
 | Missing master/reference workbook | Obtain approved workbooks separately and check the configured filenames. Releases do not include business data. |
 | Missing browser | EXE: restore the complete extracted folder. Script: rerun the Chromium install command. |
 | Permission error | Extract to a writable local folder, not Program Files or a read-only share. |
@@ -92,6 +96,9 @@ sanitized log. Never provide your password or SharePoint secret.
 
 # Process and compare with no SharePoint requests:
 .\.venv\Scripts\python.exe run.py 100005 --current --skip-sharepoint
+
+# Use a specific Vertex partition (default: the saved one, otherwise test):
+.\.venv\Scripts\python.exe run.py 100005 --current --skip-sharepoint --partition sandbox
 ```
 
 Important: non-GUI script runs currently enable SharePoint unless you supply
