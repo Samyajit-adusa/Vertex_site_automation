@@ -3,6 +3,7 @@ import csv
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -29,6 +30,9 @@ CHROME_CDP_URL = os.getenv("CHROME_CDP_URL", "").strip()
 
 VERTEX_SETTINGS_FILE = BASE_DIR / "config" / "vertex_settings.json"
 DEFAULT_VERTEX_URL = "https://peapoddigitallabs.ondemand.vertexinc.com"
+PARTITION_CHOICES = ("test", "dev", "sandbox", "admin")
+DEFAULT_PARTITION = "test"
+PARTITION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
 LOGIN_REQUIRED = "No Vertex login found. Enter it on the GUI's Vertex Login tab."
 
 LOG_FILE = ARTIFACT_DIR / "vertex_automation.log"
@@ -51,21 +55,51 @@ def validate_vertex_url(url):
     return url
 
 
-def load_vertex_url():
+def validate_partition(partition):
+    partition = (partition or "").strip()
+    if not PARTITION_PATTERN.fullmatch(partition):
+        raise ValueError("Vertex partition must be a name such as test, dev, sandbox, or admin.")
+    return partition
+
+
+def load_vertex_settings():
     if not VERTEX_SETTINGS_FILE.exists():
-        return DEFAULT_VERTEX_URL
+        return {"url": DEFAULT_VERTEX_URL, "partition": DEFAULT_PARTITION}
     try:
-        return validate_vertex_url(json.loads(VERTEX_SETTINGS_FILE.read_text(encoding="utf-8-sig")).get("url"))
+        settings = json.loads(VERTEX_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+        return {"url": validate_vertex_url(settings.get("url")),
+                "partition": validate_partition(settings.get("partition") or DEFAULT_PARTITION)}
     except (ValueError, OSError, AttributeError) as error:
         raise RuntimeError(f"Cannot load {VERTEX_SETTINGS_FILE}: {error}") from error
 
 
-def save_vertex_url(url):
-    url = validate_vertex_url(url)
+def load_vertex_url():
+    return load_vertex_settings()["url"]
+
+
+def load_partition():
+    return load_vertex_settings()["partition"]
+
+
+def save_vertex_settings(url=None, partition=None):
+    try:
+        current = load_vertex_settings()
+    except RuntimeError:
+        current = {"url": DEFAULT_VERTEX_URL, "partition": DEFAULT_PARTITION}
+    settings = {"url": validate_vertex_url(url) if url is not None else current["url"],
+                "partition": validate_partition(partition) if partition is not None else current["partition"]}
     temporary = VERTEX_SETTINGS_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"url": url}, indent=2), encoding="utf-8")
+    temporary.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     temporary.replace(VERTEX_SETTINGS_FILE)
-    return url
+    return settings
+
+
+def save_vertex_url(url):
+    return save_vertex_settings(url=url)["url"]
+
+
+def save_partition(partition):
+    return save_vertex_settings(partition=partition)["partition"]
 
 
 def login(page, vertex_url, username_value, password_value):
@@ -110,6 +144,48 @@ def login(page, vertex_url, username_value, password_value):
 
 def menu_item(page, name):
     return page.get_by_text(name, exact=True).first
+
+
+def partition_field(page):
+    # The home-page header shows a "Partition" label above a chip naming the current partition.
+    return page.locator("xpath=//*[normalize-space(text())='Partition']/..").first
+
+
+def select_partition(page, partition):
+    partition = validate_partition(partition)
+    field = partition_field(page)
+    field.wait_for(state="visible", timeout=60000)
+    if field.get_by_text(partition, exact=True).count():
+        logger.info("Vertex partition already set to %s.", partition)
+        return
+
+    dialog = page.get_by_role("dialog").filter(has_text="Select a Partition")
+    for trigger in (field.locator("[aria-label*='search' i]"), field.get_by_role("button"),
+                    field.locator("[class*='search' i]")):
+        if trigger.count() and trigger.first.is_visible():
+            trigger.first.click(timeout=30000)
+            break
+    else:
+        field.click(timeout=30000)
+    dialog.wait_for(state="visible", timeout=30000)
+
+    name = dialog.get_by_text(partition, exact=True)
+    if not name.count():
+        available = " ".join(dialog.inner_text().replace("Select a Partition", "").split())
+        try:
+            dialog.get_by_role("button", name=re.compile("close", re.I)).first.click(timeout=5000)
+        except PlaywrightError:
+            page.keyboard.press("Escape")
+        raise RuntimeError(f"Vertex partition '{partition}' is not available. Dialog shows: {available}")
+    # Deepest element holding both the partition name and its own Select button is that partition's card.
+    # Inner `has` locators are matched relative to each candidate, so build them from `page`.
+    card = dialog.locator("*").filter(has=page.get_by_text(partition, exact=True)).filter(
+        has=page.get_by_role("button", name="Select", exact=True)).last
+    card.get_by_role("button", name="Select", exact=True).click(timeout=30000)
+    dialog.wait_for(state="hidden", timeout=60000)
+    expect(partition_field(page).get_by_text(partition, exact=True)).to_be_visible(timeout=60000)
+    menu_item(page, "System").wait_for(state="visible", timeout=60000)
+    logger.info("Selected Vertex partition: %s", partition)
 
 
 def navigate_to_batch_client_interface(page):
@@ -444,9 +520,10 @@ def connect_or_launch_browser(playwright, headless, cdp_url=CHROME_CDP_URL):
 
 
 def run_workflow(file_path, headless=HEADLESS, pause_before_close=False, portal_options=None, output_dir=None,
-                 credentials=None, vertex_url=None):
+                 credentials=None, vertex_url=None, partition=None):
     portal_options = validate_portal_options(portal_options) if portal_options is not None else load_portal_options()
     vertex_url = validate_vertex_url(vertex_url) if vertex_url else load_vertex_url()
+    partition = validate_partition(partition) if partition else load_partition()
     vertex_host = urlsplit(vertex_url).hostname
     output_dir = Path(output_dir) if output_dir is not None else None
     error_screenshot = output_dir / "error.png" if output_dir is not None else ERROR_SCREENSHOT
@@ -456,7 +533,7 @@ def run_workflow(file_path, headless=HEADLESS, pause_before_close=False, portal_
     if not username or not password:
         raise RuntimeError(LOGIN_REQUIRED)
 
-    logger.info("Starting upload of %s to %s (headless=%s)", file_path, vertex_url, headless)
+    logger.info("Starting upload of %s to %s, partition %s (headless=%s)", file_path, vertex_url, partition, headless)
     with sync_playwright() as p:
         browser, context, attached = connect_or_launch_browser(p, headless)
         page = context.new_page()
@@ -486,6 +563,7 @@ def run_workflow(file_path, headless=HEADLESS, pause_before_close=False, portal_
                     session.detach()
             login(page, vertex_url, username, password)
             logger.info("Logged in. Current URL: %s", page.url.split("?", 1)[0].split("#", 1)[0])
+            select_partition(page, partition)
             navigate_to_batch_client_interface(page)
             logger.info("Opened Batch Client Interface.")
             click_input_file_search(page)

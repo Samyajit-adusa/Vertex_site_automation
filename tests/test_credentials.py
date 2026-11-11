@@ -95,6 +95,7 @@ class CredentialTests(TestCase):
             seen["masked"] = app.password_entry.cget("show") == "\u2022"
             seen["typed"] = app.collect_credentials()
             seen["url"] = app.vertex_url.get()
+            seen["partition"] = app.partition.get()
             app.close()
 
         ctk.CTk.mainloop = exercise
@@ -108,3 +109,4 @@ class CredentialTests(TestCase):
         self.assertEqual(seen["saved"], ("saved-user", "saved-pass"))
         self.assertEqual(seen["typed"], ("other-user", "typed-pass"))
         self.assertTrue(seen["url"].startswith("https://"))
+        self.assertIn(seen["partition"], workflow.vertex.PARTITION_CHOICES)

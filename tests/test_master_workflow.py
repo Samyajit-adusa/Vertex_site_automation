@@ -118,12 +118,14 @@ class MasterWorkflowTests(unittest.TestCase):
                 patch.object(master, "upload_run_files", side_effect=AssertionError("SharePoint must not be called")) as upload:
             result = master.run_master(["100005"], "2026-09-30", self.config_path,
                                        portal_options=master.vertex.DEFAULT_PORTAL_OPTIONS,
-                                       sharepoint=False, vertex_url="https://example.com")
+                                       sharepoint=False, vertex_url="https://example.com", partition="sandbox")
 
         upload.assert_not_called()
         comparison.assert_called_once()
         self.assertEqual(vertex_runner.call_count, 2)
+        self.assertTrue(all(call.kwargs["partition"] == "sandbox" for call in vertex_runner.call_args_list))
         manifest = json.loads((result / "manifest.json").read_text())
+        self.assertEqual(manifest["partition"], "sandbox")
         self.assertEqual(manifest["sharepoint"]["status"], "SKIPPED")
         self.assertEqual(manifest["comparison"]["status"], "PASSED")
         self.assertTrue(all(entry["status"] == "SUCCESS" for entry in manifest["files"]))
