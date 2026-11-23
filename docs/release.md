@@ -54,7 +54,7 @@ Keep real master/reference workbooks in approved access-controlled storage.
 
    ```powershell
    git add .github .gitignore .gitattributes .env.example VERSION CHANGELOG.md README.md
-   git add automation run.py tests config data\masters\.gitkeep data\references\.gitkeep
+   git add automation run.py tests config data\brick_and_mortar data\ecommerce
    git add scripts build_release.ps1 VertexBCI.spec requirements.txt requirements-build.txt pytest.ini docs
    git diff --cached --check
    git commit -m "Prepare versioned releases"

@@ -1,22 +1,29 @@
-"""Optional: if the real master workbooks are in master/, generating the approved code and date
-must reproduce the approved BCI Template tab exactly, and a new code may change only E, F and I."""
-from pathlib import Path
-
+"""Optional: if real master workbooks are in a mode's masters folder, generating the approved code and
+date must reproduce the approved BCI Template tab exactly, and a new code may change only E, F and I."""
 import pandas as pd
 import pytest
 
+from automation import modes
 from automation.bci.config import load_settings
 from automation.bci.master_data import load_masters
 from automation.bci.rules import build_rows
 
-MASTERS = [p for p in load_settings().master_dir.glob("*.xlsx") if not p.name.startswith("~$")]
+_, MODES = modes.load_modes()
+# Location codes such as "02604" are text in Excel; keep them as text instead of letting pandas make them numbers.
+TEXT_COLUMNS = {"Destination Location Code": str}
 
 
-@pytest.mark.skipif(not MASTERS, reason="no real master files in master/")
-def test_matches_approved_bci_template():
-    settings = load_settings()
+def mode_masters(mode):
+    return [p for p in mode.master_dir.glob("*.xlsx") if not p.name.startswith("~$")]
+
+
+@pytest.mark.parametrize("mode", MODES.values(), ids=list(MODES))
+def test_matches_approved_bci_template(mode):
+    if not mode_masters(mode):
+        pytest.skip(f"no real master files in {mode.master_dir}")
+    settings = load_settings().override(master_dir=str(mode.master_dir))
     for wb in load_masters(settings).workbooks:
-        approved = pd.read_excel(wb.path, sheet_name="BCI Template")
+        approved = pd.read_excel(wb.path, sheet_name="BCI Template", converters=TEXT_COLUMNS)
         doc_date = pd.Timestamp(approved["Document Date"].iloc[0]).date()
 
         same, _ = build_rows(wb, wb.base_code, doc_date, settings)

@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -61,7 +63,7 @@ class CredentialTests(TestCase):
         with TemporaryDirectory() as directory:
             vertex.VERTEX_SETTINGS_FILE = Path(directory) / "vertex_settings.json"
             try:
-                self.assertEqual(vertex.load_vertex_url(), vertex.DEFAULT_VERTEX_URL)
+                self.assertEqual(vertex.load_vertex_url(), vertex.resolve_mode().vertex_url)
                 vertex.save_vertex_url(" https://other.ondemand.vertexinc.com/ ")
                 self.assertEqual(vertex.load_vertex_url(), "https://other.ondemand.vertexinc.com")
             finally:
@@ -96,17 +98,32 @@ class CredentialTests(TestCase):
             seen["typed"] = app.collect_credentials()
             seen["url"] = app.vertex_url.get()
             seen["partition"] = app.partition.get()
+            seen["mode"] = app.mode_choice.get()
+            app.mode_choice.set("eCommerce")
+            app.change_mode()
+            seen["ecommerce_url"] = app.vertex_url.get()
+            seen["details"] = app.mode_details.get()
             app.close()
 
         ctk.CTk.mainloop = exercise
+        previous_settings = workflow.vertex.VERTEX_SETTINGS_FILE
+        settings_dir = TemporaryDirectory()
+        workflow.vertex.VERTEX_SETTINGS_FILE = Path(settings_dir.name) / "vertex_settings.json"
         try:
             workflow.launch_gui(argparse.Namespace(codes=[], date=None, config=workflow.GENERATOR_CONFIG,
                                                    headless=True, generate_only=True))
+            seen["saved_mode"] = workflow.vertex.load_selected_mode()
         finally:
             ctk.CTk.mainloop = original
+            workflow.vertex.VERTEX_SETTINGS_FILE = previous_settings
+            settings_dir.cleanup()
         self.assertTrue(seen["masked"])
         self.assertEqual(seen["prefilled"], "saved-user")
         self.assertEqual(seen["saved"], ("saved-user", "saved-pass"))
         self.assertEqual(seen["typed"], ("other-user", "typed-pass"))
-        self.assertTrue(seen["url"].startswith("https://"))
+        self.assertEqual(seen["mode"], "Brick & Mortar")
+        self.assertEqual(seen["url"], "https://adusa2.ondemand.vertexinc.com")
+        self.assertEqual(seen["ecommerce_url"], "https://peapoddigitallabs.ondemand.vertexinc.com")
+        self.assertIn("Prism Store List", seen["details"])
+        self.assertEqual(seen["saved_mode"], "ecommerce")
         self.assertIn(seen["partition"], workflow.vertex.PARTITION_CHOICES)

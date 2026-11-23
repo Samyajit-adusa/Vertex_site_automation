@@ -1,4 +1,13 @@
 {
-  "url": "https://adusa2.ondemand.vertexinc.com",
-  "partition": "test"
+  "mode": "brick_and_mortar",
+  "sites": {
+    "brick_and_mortar": {
+      "url": "https://adusa2.ondemand.vertexinc.com",
+      "partition": "test"
+    },
+    "ecommerce": {
+      "url": "https://peapoddigitallabs.ondemand.vertexinc.com",
+      "partition": "test"
+    }
+  }
 }

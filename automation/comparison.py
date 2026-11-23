@@ -12,8 +12,9 @@ FOLDER LAYOUT (created automatically on first run, next to this script)
 WHAT TO PUT IN input/
 
   1. The ATC reference workbook, e.g. ATC_100005_Other_Household_Products_BCI_Ahold.xlsx.
-     Ahold layout   : Prism Store List, Ahold Tax Rates, ATC Matrix, Vlookup Table
-     Delhaize layout: Prism Store List, Tax Rates (LOC / STATE / T_RATE1..8 in %), ATC Matrix
+     Ahold layout   : Prism Store List (eCommerce) or B&M Store List (Brick & Mortar), Ahold Tax Rates,
+                      ATC Matrix, Vlookup Table
+     Delhaize layout: Prism Store List or B&M Store List, Tax Rates (LOC / STATE / T_RATE1..8 in %), ATC Matrix
      Several workbooks (e.g. Ahold + Delhaize) can sit in input/ together; each is processed
      with its own lookups.
   2. The result file(s) from the tax engine (.xlsx / .xls / .csv), with the same columns as the
@@ -35,8 +36,8 @@ OUTPUT (in output/, one file per result file)
                        compares the script with the manual Tax Plan / ADUSA rate / validation
 
 LOGIC (per row)
-    documentNumber  'PDZ-100005'   -> Location Code 'PDZ' + ATC # '100005'
-    Location Code   -> Prism Store List -> Location Name 'Stop & Shop #600' -> Store # 600
+    documentNumber  'PDZ-100005' or '01294-100005' -> Location Code + ATC # '100005'
+    Location Code   -> store list -> Location Name 'Stop & Shop #600' -> Store # 600
     Store #         -> Ahold Tax Rates (Location) / Tax Rates (LOC) -> State
     State + ATC #   -> ATC Matrix -> Tax Plan (NH / VA / WV use the -AH / -DA column by legacy)
     Tax Plan        -> Ahold Tax Rates plan column for that store -> ADUSA Tax Rate (NT = 0)
@@ -49,6 +50,7 @@ Requires: Python 3.9+, pandas, openpyxl     (pip install pandas openpyxl)
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import tempfile
@@ -68,10 +70,15 @@ from .paths import application_root
 BASE_DIR = application_root()
 INPUT_DIR = BASE_DIR / "data" / "references"
 OUTPUT_DIR = BASE_DIR / "artifacts" / "comparison_output"
+logger = logging.getLogger("vertex.comparison")
 
 # Reference tabs
 PRISM_SHEET, PRISM_CODE, PRISM_NAME, PRISM_TAXPAYER, PRISM_STATE = (
     "Prism Store List", "Location Code", "Location Name", "Taxpayer Code", "Main Division")
+BM_SHEET = "B&M Store List"
+# The workflow passes the selected mode's tab (eCommerce: Prism, Brick & Mortar: B&M); the standalone
+# script accepts either.
+STORE_LIST_SHEETS = [PRISM_SHEET, BM_SHEET]
 # Tax rates tab: Ahold files use "Ahold Tax Rates" (Location / State / 1..8, decimals),
 # Delhaize files use "Tax Rates" (LOC / STATE / T_RATE1..T_RATE8, percentages). Both are supported.
 RATES_SHEETS = ["Ahold Tax Rates", "Tax Rates"]          # first one found in the workbook is used
@@ -177,22 +184,45 @@ def _alts(label) -> list[str]:
     return [label] if isinstance(label, str) else list(label)
 
 
+def _describe(label) -> str:
+    return " or ".join(f"'{a}'" for a in _alts(label))
+
+
 def find_header_row(raw: pd.DataFrame, required: list, max_scan: int = 25) -> int:
     """Row containing every required label; each label may be a list of alternatives."""
     for i in range(min(max_scan, len(raw))):
         row = {norm_text(v) for v in raw.iloc[i].tolist()}
         if all(any(norm_text(a) in row for a in _alts(r)) for r in required):
             return i
-    raise ValueError(f"header row containing {required} not found")
+    raise ValueError(f"no header row with columns {', '.join(_describe(r) for r in required)} "
+                     f"found in the first {max_scan} rows")
+
+
+def find_sheet(xls: pd.ExcelFile, candidates, purpose: str) -> str:
+    """First tab from the candidates present in the workbook, else a descriptive error."""
+    names = _alts(candidates)
+    found = next((s for s in names if s in xls.sheet_names), None)
+    if found is None:
+        raise ValueError(f"no {purpose} tab found. Looked for: {', '.join(repr(s) for s in names)}. "
+                         f"Workbook tabs: {', '.join(repr(s) for s in xls.sheet_names) or 'none'}")
+    return found
 
 
 def read_table(xls: pd.ExcelFile, sheet: str, required: list) -> pd.DataFrame:
     raw = pd.read_excel(xls, sheet_name=sheet, header=None, dtype=object)
-    h = find_header_row(raw, required)
+    try:
+        h = find_header_row(raw, required)
+    except ValueError as error:
+        raise ValueError(f"tab '{sheet}': {error}") from error
     headers = [f"_col{i}" if is_blank(v) else str(v).strip() for i, v in enumerate(raw.iloc[h])]
     df = raw.iloc[h + 1:].copy()
     df.columns = headers
-    return df.dropna(how="all").reset_index(drop=True)
+    duplicates = pd.Index([norm_text(header) for header in headers]).duplicated()
+    duplicate_headers = [header for header, duplicate in zip(headers, duplicates) if duplicate]
+    if duplicate_headers:
+        logger.warning("Duplicate columns in reference tab '%s': %s. Using the first occurrence of each.",
+                       sheet, ", ".join(duplicate_headers))
+    return df.loc[:, ~duplicates].dropna(how="all").reset_index(drop=True)
 
 
 def col(df: pd.DataFrame, label) -> str:
@@ -201,10 +231,18 @@ def col(df: pd.DataFrame, label) -> str:
         for c in df.columns:
             if norm_text(c) == norm_text(alt):
                 return c
-    raise KeyError(f"column '{label}' not found in {list(df.columns)}")
+    present = [str(c) for c in df.columns if not str(c).startswith("_col")]
+    raise ColumnNotFoundError(f"column {_describe(label)} not found. Columns present: {', '.join(present) or 'none'}")
 
 
-DOC_RE = re.compile(r"^\s*([A-Za-z]+)\s*-\s*(\d+)\s*$")
+class ColumnNotFoundError(KeyError):
+    """KeyError whose text is readable (plain KeyError wraps the message in quotes)."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
+DOC_RE = re.compile(r"^\s*([A-Za-z0-9]+)\s*-\s*(\d+)\s*$")
 STORE_HASH_RE = re.compile(r"#\s*(\d+)")
 STORE_LAST_RE = re.compile(r"(\d+)(?!.*\d)")
 
@@ -226,8 +264,9 @@ def store_from_name(name) -> str:
 class Reference:
     """All lookups from ONE ATC workbook (Ahold or Delhaize layout)."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, store_list_sheet=PRISM_SHEET):
         self.path = path
+        self.store_list_sheet = store_list_sheet
         self.prism: dict[str, dict] = {}
         self.rates: dict[str, dict] = {}
         self.atc: dict[str, dict[str, str]] = {}
@@ -237,17 +276,26 @@ class Reference:
         self.name_to_abbr: dict[str, str] = {v: k for k, v in US_STATES.items()}
         self.file_legacy = next((l for l in LEGACY_SUFFIX if l in path.name.upper()), "")
 
-        xls = pd.ExcelFile(path)
-        self._load_atc(xls)
-        self._load_prism(xls)
-        self._load_rates(xls)
-        if LOOKUP_SHEET in xls.sheet_names:
-            self._load_vlookup(xls)
-        print(f"  reference: {len(self.prism)} PRISM locations | {len(self.rates)} stores in '{self.rates_sheet}' "
+        if not path.is_file():
+            raise FileNotFoundError(f"comparison reference workbook not found: {path}")
+        try:
+            xls = pd.ExcelFile(path)
+        except Exception as error:
+            raise ValueError(f"comparison reference '{path.name}' could not be opened as an Excel workbook: {error}") from error
+        with xls:
+            steps = [("ATC matrix", self._load_atc), ("store list", self._load_prism), ("tax rates", self._load_rates)]
+            if LOOKUP_SHEET in xls.sheet_names:
+                steps.append(("Vlookup table", self._load_vlookup))
+            for step, loader in steps:
+                try:
+                    loader(xls)
+                except Exception as error:
+                    raise ValueError(f"comparison reference '{path.name}' ({step}): {error}") from error
+        print(f"  reference: {len(self.prism)} locations in '{self.store_list_used}' | {len(self.rates)} stores in '{self.rates_sheet}' "
               f"(rates {'in %' if self.rate_scale == 100 else 'as decimals'}) | ATC # {', '.join(sorted(self.atc))}")
 
     def _load_atc(self, xls) -> None:
-        atc = read_table(xls, ATC_SHEET, [ATC_ID])
+        atc = read_table(xls, find_sheet(xls, ATC_SHEET, "ATC matrix"), [ATC_ID])
         id_col = col(atc, ATC_ID)
         for _, r in atc.iterrows():
             key = norm_key(r[id_col])
@@ -257,7 +305,8 @@ class Reference:
         self.split_states = {c.split("-")[0] for c in self.all_atc_columns if re.fullmatch(r"[A-Z]{2}-[A-Z]+", c)}
 
     def _load_prism(self, xls) -> None:
-        p = read_table(xls, PRISM_SHEET, [PRISM_CODE, PRISM_NAME])
+        self.store_list_used = find_sheet(xls, self.store_list_sheet, "store list")
+        p = read_table(xls, self.store_list_used, [PRISM_CODE, PRISM_NAME])
         c_code, c_name = col(p, PRISM_CODE), col(p, PRISM_NAME)
         c_tax, c_state = col(p, PRISM_TAXPAYER), col(p, PRISM_STATE)
         for _, r in p.iterrows():
@@ -268,9 +317,7 @@ class Reference:
                                     "state_name": str(r[c_state]).strip().upper() if not is_blank(r[c_state]) else ""}
 
     def _load_rates(self, xls) -> None:
-        self.rates_sheet = next((s for s in RATES_SHEETS if s in xls.sheet_names), None)
-        if self.rates_sheet is None:
-            raise ValueError(f"no tax rates tab found (looked for {RATES_SHEETS})")
+        self.rates_sheet = find_sheet(xls, RATES_SHEETS, "tax rates")
         t = read_table(xls, self.rates_sheet, [RATES_LOCATION, RATES_STATE])
         c_loc, c_state = col(t, RATES_LOCATION), col(t, RATES_STATE)
 
@@ -399,14 +446,14 @@ class Reference:
 # =============================================================================
 def find_result_sheet(path: Path) -> tuple[str, int]:
     """Return (sheet name, 0-based header row) of the sheet holding documentNumber."""
-    xls = pd.ExcelFile(path)
-    order = sorted(xls.sheet_names, key=lambda s: s != RESULT_SHEET_PREFERRED)
-    for s in order:
-        raw = pd.read_excel(xls, sheet_name=s, header=None, dtype=object, nrows=25)
-        try:
-            return s, find_header_row(raw, [DOC_COL, CHARGED_RATE_COL])
-        except ValueError:
-            continue
+    with pd.ExcelFile(path) as xls:
+        order = sorted(xls.sheet_names, key=lambda s: s != RESULT_SHEET_PREFERRED)
+        for s in order:
+            raw = pd.read_excel(xls, sheet_name=s, header=None, dtype=object, nrows=25)
+            try:
+                return s, find_header_row(raw, [DOC_COL, CHARGED_RATE_COL])
+            except ValueError:
+                continue
     raise ValueError(f"no sheet with '{DOC_COL}' and '{CHARGED_RATE_COL}' headers")
 
 
@@ -595,7 +642,7 @@ def main() -> None:
     for p in ref_paths:
         print(f"\nLoading {p.name}")
         try:
-            refs[p] = Reference(p)
+            refs[p] = Reference(p, STORE_LIST_SHEETS)
         except Exception as exc:
             print(f"  ERROR loading reference: {exc}")
 

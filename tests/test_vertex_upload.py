@@ -77,10 +77,28 @@ def test_upload_proof_preserves_selected_file(browser, tmp_path, has_sort_attrib
         assert page.evaluate("window.sorts") == sorts_before_proof
         assert page.get_by_role("radio", name="Name = target.csv").is_checked()
         assert proof.is_file()
+        assert proof.name.startswith("upload_2")
         vertex.save_selected_file(page, file_path)
         assert page.evaluate("window.savedFile") == file_path.name
         assert page.locator("#input-file-name").input_value() == file_path.name
         assert page.locator(".ant-modal").is_hidden()
+    finally:
+        page.close()
+
+
+def test_upload_proof_fits_windows_path_limit_in_deep_folder(browser, tmp_path):
+    file_path = Path("ATC_100005_Other_Household_Products_BCI_Delhaize.csv")
+    # Folder of 225 characters: the old "upload_<file name>_<time>.png" name would exceed 259, the new one fits.
+    padding = 225 - len(str(tmp_path / "x" / file_path.stem / "screenshots")) + 1
+    folder = tmp_path / ("x" * padding) / file_path.stem / "screenshots"
+    old_name_length = len(str(folder / f"upload_{file_path.stem}_20261123_143603.png"))
+    assert old_name_length > 259
+    page = browser.new_page()
+    try:
+        page.set_content(FILE_DIALOG.replace("target.csv", file_path.name))
+        proof = vertex.capture_upload_proof(page, file_path, folder)
+        assert proof.is_file()
+        assert len(str(proof)) < 260
     finally:
         page.close()
 

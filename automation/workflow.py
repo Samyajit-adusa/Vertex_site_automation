@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import re
 import sys
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -12,6 +13,7 @@ from openpyxl import load_workbook
 
 from . import vertex
 from . import comparison as validation
+from . import modes
 from .credentials import clear_credentials, resolve_credentials, save_credentials, saved_password, saved_username
 from .sharepoint import FOLDER_URL, upload_run_files
 from .bci.config import DEFAULT_CONFIG, load_settings
@@ -42,12 +44,9 @@ def resolve_date_choice(mode, custom_date=None, today=None):
     return chosen.isoformat()
 
 
-COMPARISON_CONFIG = vertex.BASE_DIR / "config" / "comparison_options.json"
-
-
-def compare_results(results_dir, manifest, config_path=COMPARISON_CONFIG):
-    config_path = Path(config_path)
-    references = json.loads(config_path.read_text(encoding="utf-8"))["references"]
+def compare_results(results_dir, manifest, mode=None):
+    mode = vertex.resolve_mode(mode)
+    references = mode.references
     generation = json.loads(Path(manifest["generation_manifest"]).read_text(encoding="utf-8"))
     legacies = {Path(template["file_name"]).stem: template["legacy"]
                 for result in generation["results"] for template in result["templates"] if template["status"] == "SUCCESS"}
@@ -61,14 +60,21 @@ def compare_results(results_dir, manifest, config_path=COMPARISON_CONFIG):
         reports = []
         counts = {"matched": 0, "mismatched": 0, "not_validated": 0}
         try:
-            legacy = legacies[Path(entry["input"]).stem]
+            legacy = legacies.get(Path(entry["input"]).stem)
+            if legacy is None:
+                raise RuntimeError(f"Could not tell whether '{Path(entry['input']).name}' is Ahold or Delhaize: "
+                                   "it has no successful template in the generation manifest.")
             if legacy not in references:
-                raise RuntimeError(f"No explicit comparison reference configured for '{legacy}'. Separate legacy outputs are required.")
+                raise RuntimeError(f"No {mode.label} comparison reference configured for '{legacy}'. Add "
+                                   f"'modes.{mode.key}.references.{legacy}' in {mode.config_path}. "
+                                   "Separate legacy outputs are required.")
             reference_path = Path(references[legacy])
-            if not reference_path.is_absolute():
-                reference_path = config_path.resolve().parent / reference_path
+            if not reference_path.is_file():
+                raise RuntimeError(f"{mode.label} {legacy} comparison reference workbook not found: {reference_path}. "
+                                   f"Place the approved workbook there or update "
+                                   f"'modes.{mode.key}.references.{legacy}' in {mode.config_path}.")
             if legacy not in loaded:
-                loaded[legacy] = validation.Reference(reference_path)
+                loaded[legacy] = validation.Reference(reference_path, mode.store_list_sheet)
             reference = loaded[legacy]
             inputs = [Path(path) for path in entry["outputs"] if Path(path).suffix.lower() == ".xlsx"]
             if not inputs:
@@ -102,13 +108,15 @@ def compare_results(results_dir, manifest, config_path=COMPARISON_CONFIG):
                                Path(entry["input"]).name, status, counts["matched"], counts["mismatched"], counts["not_validated"])
         except Exception as error:
             entry["comparison"] = {"status": "ERROR", "error": str(error), "reports": reports}
-            errors.append(Path(entry["input"]).name)
+            errors.append(f"{Path(entry['input']).name}: {error}")
             vertex.logger.error("Comparison failed for %s: %s", entry["input"], error)
     overall = "ERROR" if errors else "REVIEW_REQUIRED" if totals["mismatched"] or totals["not_validated"] else "PASSED"
     manifest["comparison"] = {"status": overall, **totals}
     (results_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if errors:
-        raise RuntimeError(f"Vertex outputs preserved, but comparison failed for: {', '.join(errors)}. See {results_dir / 'manifest.json'}")
+        details = "\n".join(f"- {error}" for error in errors)
+        raise RuntimeError(f"Vertex outputs preserved, but comparison failed:\n{details}\n"
+                           f"See {results_dir / 'manifest.json'}")
     return manifest["comparison"]
 
 
@@ -142,8 +150,17 @@ def workbook_to_csv(source, destination, settings):
     return destination
 
 
-def generate_upload_files(codes, document_date, config_path, run_dir):
-    settings = load_settings(config_path)
+def generator_settings(config_path=GENERATOR_CONFIG, mode=None):
+    """Generator settings with the mode's master and output folders, when a mode is given."""
+    settings = load_settings(config_path or GENERATOR_CONFIG)
+    if mode is None:
+        return settings
+    return settings.override(master_dir=str(mode.master_dir), output_dir=str(mode.generator_output_dir),
+                             log_dir=str(mode.generator_log_dir))
+
+
+def generate_upload_files(codes, document_date, config_path, run_dir, mode=None):
+    settings = generator_settings(config_path, mode)
     response = BCIService(settings).generate(GenerationRequest(
         product_class_codes=codes,
         document_date=document_date,
@@ -174,11 +191,22 @@ def generate_upload_files(codes, document_date, config_path, run_dir):
     return files
 
 
+def result_folder_names(files):
+    """Short per-file result folders such as '100005_Delhaize', so Windows paths stay under 260 characters.
+    Falls back to the full file name when the name has another shape or the short names would collide."""
+    names = []
+    for path in files:
+        match = re.match(r"^ATC_(\d+)_.*_([A-Za-z]+)$", path.stem)
+        names.append(f"{match.group(1)}_{match.group(2)}" if match else path.stem)
+    return names if len(set(names)) == len(names) else [path.stem for path in files]
+
+
 def process_uploads(files, results_dir, manifest, headless, portal_options, parallel=False, runner=None,
                     credentials=None, vertex_url=None, partition=None):
     runner = runner or vertex.run_workflow
     manifest_path = results_dir / "manifest.json"
-    entries = [{"input": str(path), "status": "PENDING", "directory": str(results_dir / path.stem)} for path in files]
+    folders = [results_dir / name for name in result_folder_names(files)]
+    entries = [{"input": str(path), "status": "PENDING", "directory": str(folder)} for path, folder in zip(files, folders)]
     manifest["files"] = entries
     failures = []
 
@@ -190,7 +218,7 @@ def process_uploads(files, results_dir, manifest, headless, portal_options, para
     def worker(index):
         csv_path = files[index]
         threading.current_thread().name = f"BCI-{csv_path.stem}"
-        destination = results_dir / csv_path.stem
+        destination = folders[index]
         vertex.logger.info("Processing file %s/%s: %s", index + 1, len(files), csv_path.name)
         proof = runner(csv_path, headless=headless, pause_before_close=False,
                        portal_options=dict(portal_options), output_dir=destination, credentials=credentials,
@@ -237,8 +265,8 @@ def process_uploads(files, results_dir, manifest, headless, portal_options, para
         raise RuntimeError(f"Failed files: {', '.join(failures)}. Active workers finished; no retries. See {manifest_path}")
 
 
-def sharepoint_input_files(generation_manifest, config_path=GENERATOR_CONFIG):
-    settings = load_settings(config_path)
+def sharepoint_input_files(generation_manifest, config_path=GENERATOR_CONFIG, mode=None):
+    settings = generator_settings(config_path, mode)
     generation = json.loads(Path(generation_manifest).read_text(encoding="utf-8"))
     inputs = []
     for result in generation["results"]:
@@ -254,8 +282,8 @@ def sharepoint_input_files(generation_manifest, config_path=GENERATOR_CONFIG):
     return inputs
 
 
-def sharepoint_upload_groups(manifest, config_path=GENERATOR_CONFIG):
-    inputs = sharepoint_input_files(manifest["generation_manifest"], config_path)
+def sharepoint_upload_groups(manifest, config_path=GENERATOR_CONFIG, mode=None):
+    inputs = sharepoint_input_files(manifest["generation_manifest"], config_path, mode)
     workbooks = {Path(item["path"]).stem: item for item in inputs}
 
     groups = {"input": [], "output": [], "results": []}
@@ -273,12 +301,15 @@ def sharepoint_upload_groups(manifest, config_path=GENERATOR_CONFIG):
     return groups
 
 
-def run_master(codes, document_date=None, config_path=None, generate_only=False, headless=vertex.HEADLESS, portal_options=None, parallel=False, compare=True, sharepoint=True, credentials=None, vertex_url=None, partition=None):
+def run_master(codes, document_date=None, config_path=None, generate_only=False, headless=vertex.HEADLESS, portal_options=None, parallel=False, compare=True, sharepoint=True, credentials=None, vertex_url=None, partition=None, mode=None):
     vertex.setup_logging()
+    mode = vertex.resolve_mode(mode)
+    config_path = config_path or GENERATOR_CONFIG
+    vertex.logger.info("Mode: %s (masters: %s; results: %s)", mode.label, mode.master_dir, mode.results_dir)
     portal_options = vertex.validate_portal_options(portal_options) if portal_options is not None else vertex.load_portal_options()
     sharepoint_timestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
-    run_dir = vertex.ARTIFACT_DIR / "generated" / f"run_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
-    files = generate_upload_files(codes, document_date, config_path or GENERATOR_CONFIG, run_dir)
+    run_dir = mode.generated_dir / f"run_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
+    files = generate_upload_files(codes, document_date, config_path, run_dir, mode)
     vertex.logger.info("Prepared %s CSV files. Generation manifest: %s", len(files), run_dir / "generation.json")
     vertex.logger.info("Upload plan (each file processed once): %s", ", ".join(path.name for path in files))
     if generate_only:
@@ -286,20 +317,19 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
     credentials = resolve_credentials(credentials)
     if not credentials[0] or not credentials[1]:
         raise RuntimeError(vertex.LOGIN_REQUIRED)
-    vertex_url = vertex.validate_vertex_url(vertex_url) if vertex_url else vertex.load_vertex_url()
-    partition = vertex.validate_partition(partition) if partition else vertex.load_partition()
-    results_dir = vertex.DOWNLOAD_DIR / "master_latest"
+    vertex_url = vertex.validate_vertex_url(vertex_url) if vertex_url else vertex.load_vertex_url(mode)
+    partition = vertex.validate_partition(partition) if partition else vertex.load_partition(mode)
+    results_dir = mode.results_dir
     vertex.reset_dir(results_dir)
-    manifest = {"generation_manifest": str(run_dir / "generation.json"), "vertex_url": vertex_url,
-                "partition": partition, "portal_options": portal_options, "parallel": parallel}
+    manifest = {"generation_manifest": str(run_dir / "generation.json"), "mode": mode.key, "mode_label": mode.label,
+                "vertex_url": vertex_url, "partition": partition, "portal_options": portal_options, "parallel": parallel}
     if not sharepoint:
         manifest["sharepoint"] = {"status": "SKIPPED", "files": []}
         vertex.logger.info("SharePoint disabled; inputs, outputs, and comparison results will remain local.")
     if sharepoint:
         manifest["sharepoint"] = {"status": "RUNNING", "files": [], "timestamp": sharepoint_timestamp}
         try:
-            upload_run_files({"input": sharepoint_input_files(manifest["generation_manifest"],
-                                                                config_path or GENERATOR_CONFIG)},
+            upload_run_files({"input": sharepoint_input_files(manifest["generation_manifest"], config_path, mode)},
                              sharepoint_timestamp, manifest)
             (results_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         except Exception as error:
@@ -311,7 +341,7 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
     process_uploads(files, results_dir, manifest, headless, portal_options, parallel, credentials=credentials,
                     vertex_url=vertex_url, partition=partition)
     if compare:
-        compare_results(results_dir, manifest)
+        compare_results(results_dir, manifest, mode)
     else:
         manifest["comparison"] = {"status": "SKIPPED"}
         (results_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -319,7 +349,7 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
         manifest["sharepoint"]["status"] = "RUNNING"
         manifest["sharepoint"].pop("error", None)
         try:
-            groups = sharepoint_upload_groups(manifest, config_path or GENERATOR_CONFIG)
+            groups = sharepoint_upload_groups(manifest, config_path, mode)
             groups["input"] = []
             upload_run_files(groups, sharepoint_timestamp, manifest)
             vertex.logger.info("Uploaded %s input, output, and result files to SharePoint.",
@@ -374,13 +404,26 @@ def launch_gui(args):
             self.status = ctk.StringVar(value="Idle")
             saved_options = vertex.load_portal_options()
             self.portal_variables = {key: ctk.StringVar(value=value) for key, value in saved_options.items()}
+            _, self.modes = modes.load_modes()
+            initial_mode = vertex.resolve_mode(getattr(args, "mode", None))
+            self.mode_key = initial_mode.key
+            self.mode_choice = ctk.StringVar(value=initial_mode.label)
+            self.mode_details = ctk.StringVar()
             self.grid_columnconfigure(1, weight=1)
-            self.grid_rowconfigure(6, weight=1)
+            self.grid_rowconfigure(7, weight=1)
+            ctk.CTkLabel(self, text="Mode").grid(row=0, column=0, padx=12, pady=8, sticky="w")
+            mode_controls = ctk.CTkFrame(self, fg_color="transparent")
+            mode_controls.grid(row=0, column=1, padx=12, pady=8, sticky="ew")
+            self.mode_button = ctk.CTkSegmentedButton(mode_controls, values=[mode.label for mode in self.modes.values()],
+                                                      variable=self.mode_choice, command=self.change_mode)
+            self.mode_button.pack(side="left")
+            ctk.CTkLabel(mode_controls, textvariable=self.mode_details, anchor="w", justify="left").pack(
+                side="left", padx=12, fill="x", expand=True)
             for row, (label, variable) in enumerate((("Product codes (comma-separated)", self.codes),
                                                      ("Document date (YYYY-MM-DD)", self.document_date),
-                                                     ("Generator config", self.config))):
+                                                     ("Generator config", self.config)), start=1):
                 ctk.CTkLabel(self, text=label).grid(row=row, column=0, padx=12, pady=8, sticky="w")
-                if row == 1:
+                if row == 2:
                     date_controls = ctk.CTkFrame(self, fg_color="transparent")
                     date_controls.grid(row=row, column=1, padx=12, pady=8, sticky="ew")
                     date_controls.grid_columnconfigure(1, weight=1)
@@ -392,13 +435,13 @@ def launch_gui(args):
                 else:
                     ctk.CTkEntry(self, textvariable=variable).grid(row=row, column=1, padx=12, pady=8, sticky="ew")
             switches = ctk.CTkFrame(self, fg_color="transparent")
-            switches.grid(row=3, column=0, columnspan=2, padx=12, pady=8, sticky="ew")
+            switches.grid(row=4, column=0, columnspan=2, padx=12, pady=8, sticky="ew")
             for label, variable in (("Generate only", self.generate_only),
                                     ("Headless", self.headless), ("Pop-ups", self.popups), ("Parallel (2)", self.parallel)):
                 ctk.CTkSwitch(switches, text=label, variable=variable).pack(side="left", padx=8)
             ctk.CTkSwitch(switches, text="Use SharePoint", variable=self.sharepoint).pack(side="left", padx=8)
             actions = ctk.CTkFrame(self, fg_color="transparent")
-            actions.grid(row=4, column=0, columnspan=2, padx=12, pady=8, sticky="ew")
+            actions.grid(row=5, column=0, columnspan=2, padx=12, pady=8, sticky="ew")
             self.run_button = ctk.CTkButton(actions, text="Run workflow", command=self.start)
             self.run_button.pack(side="left", padx=4)
             ctk.CTkButton(actions, text="Clear logs", command=self.clear_logs).pack(side="left", padx=4)
@@ -410,10 +453,10 @@ def launch_gui(args):
             self.sharepoint_button.pack(side="left", padx=4)
             ctk.CTkLabel(actions, textvariable=self.status).pack(side="right", padx=8)
             self.progress = ctk.CTkProgressBar(self, mode="indeterminate")
-            self.progress.grid(row=5, column=0, columnspan=2, padx=16, pady=4, sticky="ew")
+            self.progress.grid(row=6, column=0, columnspan=2, padx=16, pady=4, sticky="ew")
             self.progress.set(0)
             self.tabs = ctk.CTkTabview(self)
-            self.tabs.grid(row=6, column=0, columnspan=2, padx=12, pady=8, sticky="nsew")
+            self.tabs.grid(row=7, column=0, columnspan=2, padx=12, pady=8, sticky="nsew")
             logs = self.tabs.add("Logs")
             portal = self.tabs.add("Portal Options")
             portal.grid_columnconfigure(1, weight=1)
@@ -435,14 +478,11 @@ def launch_gui(args):
             self.remember_login = ctk.BooleanVar(value=bool(saved_username()))
             self.login_status = ctk.StringVar()
             try:
-                self.vertex_url = ctk.StringVar(value=vertex.load_vertex_url())
+                site = vertex.load_vertex_settings(initial_mode)
             except RuntimeError:
-                self.vertex_url = ctk.StringVar(value=vertex.DEFAULT_VERTEX_URL)
-            try:
-                saved_partition = vertex.load_partition()
-            except RuntimeError:
-                saved_partition = vertex.DEFAULT_PARTITION
-            self.partition = ctk.StringVar(value=getattr(args, "partition", None) or saved_partition)
+                site = {"url": initial_mode.vertex_url, "partition": vertex.DEFAULT_PARTITION}
+            self.vertex_url = ctk.StringVar(value=site["url"])
+            self.partition = ctk.StringVar(value=getattr(args, "partition", None) or site["partition"])
             ctk.CTkLabel(login_tab, text="Vertex site URL").grid(row=0, column=0, padx=12, pady=12, sticky="w")
             url_controls = ctk.CTkFrame(login_tab, fg_color="transparent")
             url_controls.grid(row=0, column=1, padx=12, pady=12, sticky="ew")
@@ -474,9 +514,10 @@ def launch_gui(args):
             forget_login.pack(side="left")
             ctk.CTkLabel(login_tab, textvariable=self.login_status).grid(
                 row=6, column=0, columnspan=2, padx=12, pady=12, sticky="w")
-            self.credential_controls = [url_entry, save_url, partition_menu, username_entry, self.password_entry,
-                                        remember_switch, save_login, forget_login]
+            self.credential_controls = [self.mode_button, url_entry, save_url, partition_menu, username_entry,
+                                        self.password_entry, remember_switch, save_login, forget_login]
             self.refresh_login_status()
+            self.update_mode_details()
             screenshot = self.tabs.add("Screenshot")
             self.logs = ctk.CTkTextbox(logs, state="disabled", wrap="word", font=("Consolas", 12))
             self.logs.pack(fill="both", expand=True)
@@ -507,6 +548,35 @@ def launch_gui(args):
             if mode != "Custom":
                 self.document_date.set(resolve_date_choice(mode))
 
+        def current_mode(self):
+            return self.modes[self.mode_key]
+
+        def update_mode_details(self):
+            mode = self.current_mode()
+            references = sorted({str(path.parent) for path in mode.references.values()})
+            self.mode_details.set(f"Store list tab: {mode.store_list_sheet}  |  Masters: {mode.master_dir}  |  "
+                                  f"References: {', '.join(references)}  |  Outputs: {mode.artifact_dir}")
+
+        def change_mode(self, label=None):
+            if self.running:
+                return
+            mode = next(mode for mode in self.modes.values() if mode.label == self.mode_choice.get())
+            self.mode_key = mode.key
+            try:
+                site = vertex.load_vertex_settings(mode)
+            except RuntimeError as error:
+                self.log(f"WARNING: {error}")
+                site = {"url": mode.vertex_url, "partition": vertex.DEFAULT_PARTITION}
+            self.vertex_url.set(site["url"])
+            self.partition.set(site["partition"])
+            self.update_mode_details()
+            try:
+                vertex.save_selected_mode(mode)
+            except (OSError, RuntimeError) as error:
+                self.log(f"WARNING: Could not remember the selected mode: {error}")
+            self.log(f"Mode: {mode.label} (Vertex site {site['url']}, partition {site['partition']}, "
+                     f"store list tab '{mode.store_list_sheet}')")
+
         def start(self):
             if self.running:
                 self.log("A workflow is already running; additional start ignored.")
@@ -527,6 +597,7 @@ def launch_gui(args):
             options = (codes, selected_date,
                        Path(self.config.get()), self.generate_only.get(), self.headless.get(),
                        {key: variable.get() for key, variable in self.portal_variables.items()}, self.parallel.get(), self.compare.get(), self.sharepoint.get())
+            run_mode = self.current_mode()
             if not options[3]:
                 try:
                     vertex_url = vertex.validate_vertex_url(self.vertex_url.get())
@@ -546,10 +617,11 @@ def launch_gui(args):
                     legacies = settings.raw["legacies"]
                     combined = settings.section("output").get("combine_legacies", True)
                     count = len(set(codes)) * (1 if combined else len(legacies))
-                    mode = "combined legacy file" if combined else "separate files for " + ", ".join(legacies)
+                    layout = "combined legacy file" if combined else "separate files for " + ", ".join(legacies)
                     execution = "with up to two concurrent workers" if options[6] else "in sequence"
-                    plan = f"{count} files will be processed once, {execution} ({mode})."
+                    plan = f"Mode: {run_mode.label}\n\n{count} files will be processed once, {execution} ({layout})."
                     plan += f"\n\nVertex site: {vertex_url}\nVertex partition: {partition}\nVertex account: {credentials[0]}"
+                    plan += f"\n\nMasters: {run_mode.master_dir}\nResults: {run_mode.results_dir}"
                     plan += "\n\nPortal options:\n" + "\n".join(options[5].values())
                     plan += "\n\nSharePoint: " + ("Enabled" if options[8] else "Skipped (local files only)")
                     self.log(plan)
@@ -560,7 +632,7 @@ def launch_gui(args):
                     return
                 self.persist_login(*credentials)
                 try:
-                    vertex.save_vertex_settings(vertex_url, partition)
+                    vertex.save_vertex_settings(vertex_url, partition, run_mode)
                 except (OSError, RuntimeError) as error:
                     self.log(f"WARNING: Could not save the Vertex site settings: {error}")
             try:
@@ -575,12 +647,12 @@ def launch_gui(args):
             self.results_button.configure(state="disabled")
             self.status.set("Running")
             self.progress.start()
-            threading.Thread(target=self.worker, args=(options,), daemon=True).start()
+            threading.Thread(target=self.worker, args=(options, run_mode), daemon=True).start()
 
-        def worker(self, options):
+        def worker(self, options, run_mode):
             started = time.time()
             try:
-                result = run_master(*options)
+                result = run_master(*options, mode=run_mode)
                 shots = list(result.rglob("*.png")) if not options[3] else []
                 shot = max(shots, key=lambda path: path.stat().st_mtime) if shots else None
                 message = "Generation complete" if options[3] else "All batches completed and outputs converted"
@@ -596,7 +668,7 @@ def launch_gui(args):
                 events.put(("done", True, f"{message}: {result}", result, shot))
             except Exception as error:
                 vertex.logger.exception("Master workflow failed")
-                candidates = list((vertex.DOWNLOAD_DIR / "master_latest").rglob("error.png"))
+                candidates = list(run_mode.results_dir.rglob("error.png"))
                 candidates = [path for path in candidates if path.stat().st_mtime >= started]
                 shot = max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
                 events.put(("done", False, str(error), None, shot))
@@ -642,10 +714,11 @@ def launch_gui(args):
 
         def save_url(self):
             try:
-                settings = vertex.save_vertex_settings(self.vertex_url.get(), self.partition.get())
+                settings = vertex.save_vertex_settings(self.vertex_url.get(), self.partition.get(), self.current_mode())
                 self.vertex_url.set(settings["url"])
                 self.partition.set(settings["partition"])
-                self.log(f"Vertex site saved: {settings['url']} (partition: {settings['partition']})")
+                self.log(f"{self.current_mode().label} Vertex site saved: {settings['url']} "
+                         f"(partition: {settings['partition']})")
             except (ValueError, OSError, RuntimeError) as error:
                 self.log(f"ERROR: {error}")
 
@@ -729,13 +802,20 @@ def main():
     dates.add_argument("--month-start", action="store_true", help="Use the first day of the current month")
     parser.add_argument("--config", type=Path, default=GENERATOR_CONFIG)
     parser.add_argument("--generate-only", action="store_true", help="Generate CSVs without contacting Vertex")
-    parser.add_argument("--partition", help="Vertex partition to select after login (default: saved setting, else test)")
+    parser.add_argument("--partition", help="Vertex partition to select after login (default: saved setting for the mode, else test)")
+    parser.add_argument("--mode", help="brick_and_mortar or ecommerce (labels also accepted; default: last selected, "
+                                       "else the default in config/modes.json)")
     browser = parser.add_mutually_exclusive_group()
     browser.add_argument("--headless", dest="headless", action="store_true")
     browser.add_argument("--show-browser", dest="headless", action="store_false")
     parser.set_defaults(headless=vertex.HEADLESS)
     args = parser.parse_args()
     args.codes = parse_product_codes(args.codes)
+    if args.mode:
+        try:
+            args.mode = vertex.resolve_mode(args.mode).key
+        except (ValueError, RuntimeError) as error:
+            parser.error(str(error))
     if args.gui:
         launch_gui(args)
         return
@@ -745,7 +825,7 @@ def main():
         document_date = resolve_date_choice("Custom" if args.date else "Month start" if args.month_start else "Today", args.date)
         run_master(args.codes, document_date, args.config, args.generate_only, args.headless,
                    parallel=args.parallel, compare=not args.skip_comparison, sharepoint=not args.skip_sharepoint,
-                   partition=args.partition)
+                   partition=args.partition, mode=args.mode)
     except Exception as error:
         vertex.logger.error("Master workflow failed: %s", error)
         sys.exit(1)

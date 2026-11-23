@@ -10,15 +10,15 @@ automation/workflow.py   Generation, scheduling, GUI, and comparison orchestrati
 automation/vertex.py     Browser login, uploads, task monitoring, and downloads
 automation/comparison.py Tax-rate validation and report formatting
 automation/bci/          Generator service, rules, API, and CLI
-config/                  Generator, portal, and comparison settings
-data/masters/            Approved generation workbooks
-data/references/         Tax-rate comparison workbooks
-artifacts/               Generated files, downloads, screenshots, and logs
+config/                  Generator, portal, mode, and Vertex site settings
+data/<mode>/masters/     Approved generation workbooks (mode: brick_and_mortar or ecommerce)
+data/<mode>/references/  Tax-rate comparison workbooks
+artifacts/bm|ecom/       Generated files, downloads, and screenshots per mode; shared log in artifacts/
 tests/                   Master integration and generator tests
 docs/                    Generator documentation
 ```
 
-The Vertex site URL is set on the GUI's **Vertex Login** tab and stored in `config/vertex_settings.json`. The Vertex username and password are entered on the same tab and, if remembered, stored in Windows Credential Manager; they are not kept in `.env`. The root `.env` holds only the SharePoint app credentials and browser options. Settings and data paths are resolved independently of the terminal working directory. Use `python -m automation.vertex path/to/file.csv` for standalone single-file uploads; it uses the saved login and URL.
+Modes (Brick & Mortar, eCommerce) are defined in `config/modes.json`: each has its own Vertex URL, store-list tab (`B&M Store List` or `Prism Store List`), master and reference folders, and artifact folder. Choose the mode in the GUI or with `--mode`. The Vertex site URL and partition are set per mode on the GUI's **Vertex Login** tab and stored in `config/vertex_settings.json` as `{"mode": ..., "sites": {<mode>: {"url", "partition"}}}`. The Vertex username and password are entered on the same tab and, if remembered, stored in Windows Credential Manager; they are not kept in `.env`. The root `.env` holds only the SharePoint app credentials and browser options. Settings and data paths are resolved independently of the terminal working directory. Use `python -m automation.vertex path/to/file.csv` for standalone single-file uploads; it uses the saved login and the selected mode's URL.
 
 ### Reuse a signed-in Chrome session
 
@@ -36,10 +36,12 @@ Sign in to Vertex in that window, then set `CHROME_CDP_URL=http://127.0.0.1:9222
 pip install -r requirements.txt
 ```
 
-Put the master workbooks in `data/masters/`, one per legacy. The legacy is read from the file name, so the name must contain `Ahold` or `Delhaize`, e.g. `ATC_100005_Other_Household_Products_BCI_Ahold.xlsx`. Each workbook needs:
+Put the master workbooks in `data/<mode>/masters/`, one per legacy. The legacy is read from the file name, so the name must contain `Ahold` or `Delhaize`, e.g. `ATC_100005_Other_Household_Products_BCI_Ahold.xlsx`. The workflow uses the selected mode's folder; the generator-only CLI and API use `master_dir` in `config/generator.json` (Brick & Mortar). Each workbook needs:
 
 - **BCI Template** – the approved template. Its rows (stores, Division Codes, constants) are reused for every new code. The workbook must have been saved in Excel, so the formula columns (Division Code, Document Number) have their values stored.
 - **ATC Matrix** (optional) – only used to put the code's description in the file name.
+
+Location codes may be alphabetic, numeric, or alphanumeric. Store codes with leading zeros as text and use the same code in the master and reference workbooks. If a reference tab repeats a column header (case and whitespace are ignored), comparison logs a warning and uses the leftmost column, even when its value is blank.
 
 ## 2. Run
 
@@ -50,7 +52,7 @@ Put the master workbooks in `data/masters/`, one per legacy. The legacy is read 
 | List valid codes | `python -m automation.bci.cli --list-codes` |
 | Tests | `python -m pytest` |
 
-Generator files are written to `artifacts/generator_output/<document date>/`. Upload-ready CSVs are in `artifacts/generated/`; the latest master results are in `artifacts/downloads/master_latest/`.
+Generator files are written to `artifacts/<out>/generator_output/<document date>/`, where `<out>` is `bm` or `ecom`. Upload-ready CSVs are in `artifacts/<out>/generated/`; the latest master results are in `artifacts/<out>/downloads/master_latest/<code>_<legacy>/` (for example `100005_Delhaize`). Folder names are kept short because Windows limits paths to 260 characters unless long paths are enabled.
 
 ## 3. Business rules
 

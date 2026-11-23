@@ -55,3 +55,24 @@ def test_validation_catches_corruption(settings):
     rows.loc[0, "Division Code"] = None
     with pytest.raises(TemplateValidationError, match="blank values"):
         validate_template(rows, "100010", settings, stats)
+
+
+@pytest.mark.parametrize("location", ["PDZ", "01294", "1294", "ABC12", "abc12", "12bC34"])
+def test_location_code_formats_are_preserved_and_valid(settings, location):
+    ahold = masters_by_legacy(settings)["Ahold"]
+    ahold.base_rows.loc[0, "Destination Location Code"] = location
+    rows, stats = build_rows(ahold, "100010", TODAY, settings)
+
+    assert rows.loc[0, "Destination Location Code"] == location
+    assert rows.loc[0, "Document Number"] == f"{location}-100010"
+    validate_template(rows, "100010", settings, stats)
+
+
+@pytest.mark.parametrize("location", ["AB-12", "AB_12"])
+def test_location_code_with_punctuation_is_rejected(settings, location):
+    ahold = masters_by_legacy(settings)["Ahold"]
+    ahold.base_rows.loc[0, "Destination Location Code"] = location
+    rows, stats = build_rows(ahold, "100010", TODAY, settings)
+
+    with pytest.raises(TemplateValidationError, match="malformed Document Numbers"):
+        validate_template(rows, "100010", settings, stats)

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from automation import workflow as master
 
@@ -105,10 +105,11 @@ class MasterWorkflowTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (folder / f"result.{category}").write_text(input_path.name)
 
-        def compare(results_dir, manifest):
+        def compare(results_dir, manifest, mode):
             manifest["comparison"] = {"status": "PASSED"}
             (results_dir / "manifest.json").write_text(json.dumps(manifest))
 
+        mode = self.make_mode({}, key="brick_and_mortar", label="Brick & Mortar")
         with patch.object(master.vertex, "ARTIFACT_DIR", self.root / "artifacts"), \
                 patch.object(master.vertex, "DOWNLOAD_DIR", self.root / "downloads"), \
                 patch.object(master.vertex, "setup_logging"), \
@@ -118,13 +119,20 @@ class MasterWorkflowTests(unittest.TestCase):
                 patch.object(master, "upload_run_files", side_effect=AssertionError("SharePoint must not be called")) as upload:
             result = master.run_master(["100005"], "2026-09-30", self.config_path,
                                        portal_options=master.vertex.DEFAULT_PORTAL_OPTIONS,
-                                       sharepoint=False, vertex_url="https://example.com", partition="sandbox")
+                                       sharepoint=False, vertex_url="https://example.com", partition="sandbox",
+                                       mode=mode)
 
         upload.assert_not_called()
         comparison.assert_called_once()
+        self.assertIs(comparison.call_args.args[2], mode)
+        self.assertEqual(result, mode.results_dir)
+        self.assertTrue(result.is_relative_to(self.root / "artifacts" / "brick_and_mortar"))
         self.assertEqual(vertex_runner.call_count, 2)
         self.assertTrue(all(call.kwargs["partition"] == "sandbox" for call in vertex_runner.call_args_list))
         manifest = json.loads((result / "manifest.json").read_text())
+        self.assertEqual(manifest["mode"], "brick_and_mortar")
+        self.assertTrue(Path(manifest["generation_manifest"]).is_relative_to(mode.generated_dir))
+        self.assertTrue(any(mode.generator_output_dir.rglob("*.xlsx")))
         self.assertEqual(manifest["partition"], "sandbox")
         self.assertEqual(manifest["sharepoint"]["status"], "SKIPPED")
         self.assertEqual(manifest["comparison"]["status"], "PASSED")
@@ -213,6 +221,13 @@ class MasterWorkflowTests(unittest.TestCase):
             self.assertEqual(workbook.active['A2'].value, path.stem)
             workbook.close()
 
+    def test_result_folders_use_short_code_and_legacy_names(self):
+        files = [Path("ATC_100005_Other_Household_Products_BCI_Ahold.csv"),
+                 Path("ATC_100005_Other_Household_Products_BCI_Delhaize.csv"), Path("custom.csv")]
+        self.assertEqual(master.result_folder_names(files), ["100005_Ahold", "100005_Delhaize", "custom"])
+        clashing = [Path("ATC_100005_A_Ahold.csv"), Path("ATC_100005_B_Ahold.csv")]
+        self.assertEqual(master.result_folder_names(clashing), ["ATC_100005_A_Ahold", "ATC_100005_B_Ahold"])
+
     def test_parallel_failure_drains_active_work_and_skips_queued(self):
         barrier = threading.Barrier(2)
         files = [self.root / f'file{number}.csv' for number in range(4)]
@@ -231,14 +246,20 @@ class MasterWorkflowTests(unittest.TestCase):
         self.assertEqual([entry['status'] for entry in manifest['files']],
                          ['FAILED', 'FAILED', 'SKIPPED', 'SKIPPED'])
 
-    def comparison_fixture(self):
+    def make_mode(self, references, store_list_sheet="Prism Store List", key="ecommerce", label="eCommerce"):
+        return master.modes.Mode(key=key, label=label, vertex_url="https://example.com",
+                                 store_list_sheet=store_list_sheet, master_dir=self.root / "master",
+                                 artifact_dir=self.root / "artifacts" / key, references=references,
+                                 config_path=self.root / "modes.json")
+
+    def comparison_fixture(self, workbook_sheet="Prism Store List", mode_sheet="Prism Store List"):
         reference = self.root / "Reference_Ahold.xlsx"
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "ATC Matrix"
         sheet.append(["ATC #", "CT"])
         sheet.append([100005, 1])
-        prism = workbook.create_sheet("Prism Store List")
+        prism = workbook.create_sheet(workbook_sheet)
         prism.append(["Location Code", "Location Name", "Taxpayer Code", "Main Division"])
         prism.append(["PDZ", "Store #1", 2000, "CONNECTICUT"])
         rates = workbook.create_sheet("Ahold Tax Rates")
@@ -246,8 +267,7 @@ class MasterWorkflowTests(unittest.TestCase):
         rates.append([1, "CT", 0.06])
         workbook.save(reference)
         workbook.close()
-        config = self.root / "comparison.json"
-        config.write_text(json.dumps({"references": {"Ahold": str(reference)}}))
+        mode = self.make_mode({"Ahold": reference}, mode_sheet)
         generation = self.root / "generation.json"
         generation.write_text(json.dumps({"results": [{"templates": [
             {"file_name": "input_Ahold.xlsx", "legacy": "Ahold", "status": "SUCCESS"}]}]}))
@@ -265,24 +285,103 @@ class MasterWorkflowTests(unittest.TestCase):
         workbook.close()
         manifest = {"generation_manifest": str(generation), "files": [
             {"input": "input_Ahold.csv", "status": "SUCCESS", "directory": str(destination), "outputs": [str(source)]}]}
-        return results, manifest, config
+        return results, manifest, mode
 
     def test_comparison_reports_match_mismatch_and_missing_atc(self):
-        results, manifest, config = self.comparison_fixture()
-        summary = master.compare_results(results, manifest, config)
+        results, manifest, mode = self.comparison_fixture()
+        summary = master.compare_results(results, manifest, mode)
         self.assertEqual(summary, {"status": "REVIEW_REQUIRED", "matched": 1,
                                    "mismatched": 1, "not_validated": 1})
         report = Path(manifest["files"][0]["comparison"]["reports"][0])
         self.assertTrue(report.is_relative_to(results / "input_Ahold" / "comparison"))
         self.assertEqual(manifest["files"][0]["status"], "SUCCESS")
 
+    def test_brick_and_mortar_mode_reads_bm_store_list(self):
+        results, manifest, mode = self.comparison_fixture("B&M Store List", "B&M Store List")
+        summary = master.compare_results(results, manifest, mode)
+        self.assertEqual(summary["matched"], 1)
+        self.assertEqual(summary["mismatched"], 1)
+
+    def test_comparison_supports_store_codes_and_first_duplicate_column(self):
+        results, manifest, mode = self.comparison_fixture("B&M Store List", "B&M Store List")
+        reference = mode.references["Ahold"]
+        workbook = load_workbook(reference)
+        store_list = workbook["B&M Store List"]
+        store_list["E1"] = "Location Code"
+        store_list["E2"] = "99999"
+        store_list.append(["01294", "Store #1", 2000, "CONNECTICUT", "99999"])
+        store_list.append(["aB12", "Store #1", 2000, "CONNECTICUT", "wrong"])
+        workbook.save(reference)
+        workbook.close()
+
+        source = Path(manifest["files"][0]["outputs"][0])
+        workbook = load_workbook(source)
+        sheet = workbook.active
+        sheet.append(["01294-100005", "0.06"])
+        sheet.append(["aB12-100005", "0.06"])
+        sheet.append(["99999-100005", "0.06"])
+        sheet.append(["1294-100005", "0.06"])
+        workbook.save(source)
+        workbook.close()
+
+        summary = master.compare_results(results, manifest, mode)
+        self.assertEqual(summary, {"status": "REVIEW_REQUIRED", "matched": 3,
+                                   "mismatched": 1, "not_validated": 3})
+
+        report = Path(manifest["files"][0]["comparison"]["reports"][0])
+        workbook = load_workbook(report, read_only=True, data_only=True)
+        try:
+            rows = iter(workbook["Sheet"].iter_rows(values_only=True))
+            headers = next(rows)
+            by_doc = {row[0]: dict(zip(headers, row)) for row in rows}
+            self.assertEqual(by_doc["01294-100005"]["Prism Store Number"], "01294")
+            self.assertIs(by_doc["01294-100005"]["Tax Rate Validation"], True)
+            self.assertIs(by_doc["aB12-100005"]["Tax Rate Validation"], True)
+            self.assertEqual(by_doc["99999-100005"]["Match Status"], master.validation.S_NO_PRISM)
+            self.assertEqual(by_doc["1294-100005"]["Match Status"], master.validation.S_NO_PRISM)
+        finally:
+            workbook.close()
+
+    def test_brick_and_mortar_mode_rejects_prism_workbook(self):
+        results, manifest, mode = self.comparison_fixture("Prism Store List", "B&M Store List")
+        with self.assertRaises(RuntimeError) as raised:
+            master.compare_results(results, manifest, mode)
+        self.assertIn("Looked for: 'B&M Store List'. Workbook tabs: 'ATC Matrix', 'Prism Store List'",
+                      str(raised.exception))
+
     def test_comparison_error_preserves_vertex_output(self):
-        results, manifest, config = self.comparison_fixture()
-        config.write_text(json.dumps({"references": {}}))
+        results, manifest, _ = self.comparison_fixture()
         with self.assertRaisesRegex(RuntimeError, "Vertex outputs preserved"):
-            master.compare_results(results, manifest, config)
+            master.compare_results(results, manifest, self.make_mode({}))
         self.assertTrue(Path(manifest["files"][0]["outputs"][0]).exists())
         self.assertEqual(manifest["comparison"]["status"], "ERROR")
+
+    def test_comparison_error_names_missing_store_list_tab(self):
+        results, manifest, mode = self.comparison_fixture("B&M Store List", "Prism Store List")
+        with self.assertRaises(RuntimeError) as raised:
+            master.compare_results(results, manifest, mode)
+        message = str(raised.exception)
+        self.assertIn("input_Ahold.csv: comparison reference 'Reference_Ahold.xlsx' (store list)", message)
+        self.assertIn("Looked for: 'Prism Store List'", message)
+        self.assertIn("'B&M Store List'", message)
+        self.assertIn("Looked for: 'Prism Store List'", manifest["files"][0]["comparison"]["error"])
+
+    def test_comparison_error_names_missing_column(self):
+        results, manifest, mode = self.comparison_fixture()
+        workbook = load_workbook(mode.references["Ahold"])
+        workbook["Prism Store List"]["C1"] = "Taxpayer"
+        workbook.save(mode.references["Ahold"])
+        workbook.close()
+        with self.assertRaisesRegex(RuntimeError, r"\(store list\): column 'Taxpayer Code' not found\. "
+                                                  r"Columns present: Location Code, Location Name, Taxpayer"):
+            master.compare_results(results, manifest, mode)
+
+    def test_comparison_error_names_missing_reference_file(self):
+        results, manifest, _ = self.comparison_fixture()
+        mode = self.make_mode({"Ahold": self.root / "missing" / "Reference_Ahold.xlsx"})
+        with self.assertRaisesRegex(RuntimeError, r"eCommerce Ahold comparison reference workbook not found: "
+                                                  r".*Reference_Ahold\.xlsx.*modes\.ecommerce\.references\.Ahold"):
+            master.compare_results(results, manifest, mode)
 
     def test_sequential_mode_processes_each_file_once(self):
         files = [self.root / f'file{number}.csv' for number in range(3)]

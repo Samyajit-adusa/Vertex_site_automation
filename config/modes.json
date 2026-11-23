@@ -1,0 +1,27 @@
+{
+  "default_mode": "brick_and_mortar",
+  "modes": {
+    "brick_and_mortar": {
+      "label": "Brick & Mortar",
+      "vertex_url": "https://adusa2.ondemand.vertexinc.com",
+      "store_list_sheet": "B&M Store List",
+      "master_dir": "../data/brick_and_mortar/masters",
+      "artifact_dir": "../artifacts/bm",
+      "references": {
+        "Ahold": "../data/brick_and_mortar/references/ATC 100005 Other Household Products BCI Ahold.xlsx",
+        "Delhaize": "../data/brick_and_mortar/references/ATC 100005 Other Household Products BCI Delhaize.xlsx"
+      }
+    },
+    "ecommerce": {
+      "label": "eCommerce",
+      "vertex_url": "https://peapoddigitallabs.ondemand.vertexinc.com",
+      "store_list_sheet": "Prism Store List",
+      "master_dir": "../data/ecommerce/masters",
+      "artifact_dir": "../artifacts/ecom",
+      "references": {
+        "Ahold": "../data/ecommerce/references/ATC 100005 Other Household Products BCI Ahold.xlsx",
+        "Delhaize": "../data/ecommerce/references/ATC 100005 Other Household Products BCI Delhaize.xlsx"
+      }
+    }
+  }
+}

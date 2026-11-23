@@ -72,7 +72,7 @@ def validate_template(rows: pd.DataFrame, product_class_code: str, settings: Set
         problems.append("Product Class Code mismatch")
 
     expected_doc = re.compile(re.escape(tpl["document_number_pattern"])
-                              .replace(re.escape("{location_code}"), r"[A-Z0-9]+")
+                              .replace(re.escape("{location_code}"), r"[A-Za-z0-9]+")
                               .replace(re.escape("{product_class_code}"), re.escape(product_class_code)))
     bad_docs = rows.loc[~rows[doc_col].astype(str).str.fullmatch(expected_doc), doc_col]
     if len(bad_docs):

@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from openpyxl import Workbook
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+from . import modes
 from .credentials import resolve_credentials
 from .paths import application_root
 
@@ -29,7 +30,6 @@ HEADLESS = os.getenv("HEADLESS", "false").lower() == "true"
 CHROME_CDP_URL = os.getenv("CHROME_CDP_URL", "").strip()
 
 VERTEX_SETTINGS_FILE = BASE_DIR / "config" / "vertex_settings.json"
-DEFAULT_VERTEX_URL = "https://peapoddigitallabs.ondemand.vertexinc.com"
 PARTITION_CHOICES = ("test", "dev", "sandbox", "admin")
 DEFAULT_PARTITION = "test"
 PARTITION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}")
@@ -62,44 +62,98 @@ def validate_partition(partition):
     return partition
 
 
-def load_vertex_settings():
+def _read_settings_file():
     if not VERTEX_SETTINGS_FILE.exists():
-        return {"url": DEFAULT_VERTEX_URL, "partition": DEFAULT_PARTITION}
+        return {}
     try:
-        settings = json.loads(VERTEX_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
-        return {"url": validate_vertex_url(settings.get("url")),
-                "partition": validate_partition(settings.get("partition") or DEFAULT_PARTITION)}
-    except (ValueError, OSError, AttributeError) as error:
+        raw = json.loads(VERTEX_SETTINGS_FILE.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("expected a JSON object")
+        return raw
+    except (ValueError, OSError) as error:
         raise RuntimeError(f"Cannot load {VERTEX_SETTINGS_FILE}: {error}") from error
 
 
-def load_vertex_url():
-    return load_vertex_settings()["url"]
+def _sites(raw):
+    """Per-mode site settings. A pre-mode file (flat url/partition) keeps its partition for every mode."""
+    if isinstance(raw.get("sites"), dict):
+        return {key: dict(value) for key, value in raw["sites"].items() if isinstance(value, dict)}
+    if raw.get("partition"):
+        return {key: {"partition": raw["partition"]} for key in modes.load_modes()[1]}
+    return {}
 
 
-def load_partition():
-    return load_vertex_settings()["partition"]
+def resolve_mode(mode=None):
+    """Mode object for a Mode, key, or label; the saved selection (else configured default) when empty."""
+    if isinstance(mode, modes.Mode):
+        return mode
+    return modes.get_mode(mode or load_selected_mode())
 
 
-def save_vertex_settings(url=None, partition=None):
+def load_selected_mode():
+    default, available = modes.load_modes()
     try:
-        current = load_vertex_settings()
+        selected = _read_settings_file().get("mode")
     except RuntimeError:
-        current = {"url": DEFAULT_VERTEX_URL, "partition": DEFAULT_PARTITION}
+        selected = None
+    return selected if selected in available else default
+
+
+def load_vertex_settings(mode=None):
+    mode = resolve_mode(mode)
+    site = _sites(_read_settings_file()).get(mode.key, {})
+    try:
+        return {"url": validate_vertex_url(site.get("url") or mode.vertex_url),
+                "partition": validate_partition(site.get("partition") or DEFAULT_PARTITION)}
+    except (ValueError, AttributeError) as error:
+        raise RuntimeError(f"Cannot load {VERTEX_SETTINGS_FILE} ({mode.label}): {error}") from error
+
+
+def load_vertex_url(mode=None):
+    return load_vertex_settings(mode)["url"]
+
+
+def load_partition(mode=None):
+    return load_vertex_settings(mode)["partition"]
+
+
+def _write_settings(raw):
+    temporary = VERTEX_SETTINGS_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    temporary.replace(VERTEX_SETTINGS_FILE)
+
+
+def save_vertex_settings(url=None, partition=None, mode=None):
+    mode = resolve_mode(mode)
+    try:
+        raw = _read_settings_file()
+        current = load_vertex_settings(mode)
+    except RuntimeError:
+        raw, current = {}, {"url": mode.vertex_url, "partition": DEFAULT_PARTITION}
     settings = {"url": validate_vertex_url(url) if url is not None else current["url"],
                 "partition": validate_partition(partition) if partition is not None else current["partition"]}
-    temporary = VERTEX_SETTINGS_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    temporary.replace(VERTEX_SETTINGS_FILE)
+    sites = _sites(raw)
+    sites[mode.key] = settings
+    _write_settings({"mode": raw.get("mode") or mode.key, "sites": sites})
     return settings
 
 
-def save_vertex_url(url):
-    return save_vertex_settings(url=url)["url"]
+def save_selected_mode(mode):
+    mode = resolve_mode(mode)
+    try:
+        raw = _read_settings_file()
+    except RuntimeError:
+        raw = {}
+    _write_settings({"mode": mode.key, "sites": _sites(raw)})
+    return mode.key
 
 
-def save_partition(partition):
-    return save_vertex_settings(partition=partition)["partition"]
+def save_vertex_url(url, mode=None):
+    return save_vertex_settings(url=url, mode=mode)["url"]
+
+
+def save_partition(partition, mode=None):
+    return save_vertex_settings(partition=partition, mode=mode)["partition"]
 
 
 def login(page, vertex_url, username_value, password_value):
@@ -472,7 +526,9 @@ def capture_upload_proof(page, file_path, screenshot_dir=None):
 
     page.mouse.move(0, 0)
     page.wait_for_timeout(300)
-    path = reset_dir(Path(screenshot_dir) if screenshot_dir is not None else SCREENSHOT_DIR) / f"upload_{file_path.stem}_{datetime.now():%Y%m%d_%H%M%S}.png"
+    # A per-file folder already carries the file name; repeating it can exceed Windows' 260-character path limit.
+    name = "upload" if screenshot_dir is not None else f"upload_{file_path.stem}"
+    path = reset_dir(Path(screenshot_dir) if screenshot_dir is not None else SCREENSHOT_DIR) / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.png"
     dialog.locator(".ant-modal-content").screenshot(path=path)
     logger.info("Saved upload proof screenshot: %s", path)
     return path

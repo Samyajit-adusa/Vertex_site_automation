@@ -15,8 +15,9 @@ SHARED_FILES = (
     "VERSION", "README.md", "CHANGELOG.md", ".env.example",
     "docs/release.md", "docs/security_review.md",
     "config/generator.json", "config/portal_options.json",
-    "config/comparison_options.json", "config/vertex_settings.json",
-    "data/masters/.gitkeep", "data/references/.gitkeep",
+    "config/modes.json", "config/vertex_settings.json",
+    "data/brick_and_mortar/masters/.gitkeep", "data/brick_and_mortar/references/.gitkeep",
+    "data/ecommerce/masters/.gitkeep", "data/ecommerce/references/.gitkeep",
 )
 LOCAL_DIRECTORIES = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".auth",

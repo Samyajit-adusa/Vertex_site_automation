@@ -1,7 +1,7 @@
 {
-  "master_dir": "../data/masters",
-  "output_dir": "../artifacts/generator_output",
-  "log_dir": "../artifacts/generator_logs",
+  "master_dir": "../data/brick_and_mortar/masters",
+  "output_dir": "../artifacts/brick_and_mortar/generator_output",
+  "log_dir": "../artifacts/brick_and_mortar/generator_logs",
   "legacies": [
     "Ahold",
     "Delhaize"
