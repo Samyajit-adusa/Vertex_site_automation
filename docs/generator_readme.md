@@ -52,7 +52,7 @@ Location codes may be alphabetic, numeric, or alphanumeric. Store codes with lea
 | List valid codes | `python -m automation.bci.cli --list-codes` |
 | Tests | `python -m pytest` |
 
-Generator files are written to `artifacts/<out>/generator_output/<document date>/`, where `<out>` is `bm` or `ecom`. Upload-ready CSVs are in `artifacts/<out>/generated/`; the latest master results are in `artifacts/<out>/downloads/master_latest/<code>_<legacy>/` (for example `100005_Delhaize`). Folder names are kept short because Windows limits paths to 260 characters unless long paths are enabled.
+Generator files are written to `artifacts/<out>/generator_output/<document date>/`, where `<out>` is `bm` or `ecom`. Upload-ready CSVs are in `artifacts/<out>/generated/`; master results are kept per run in `artifacts/<out>/downloads/<YYYYMMDD_HHMMSS>/<code>/` (for example `20261125_130842/100005`), where Ahold and Delhaize files share the code folder. Folder names are kept short because Windows limits paths to 260 characters unless long paths are enabled.
 
 ## 3. Business rules
 

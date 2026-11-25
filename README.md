@@ -98,12 +98,14 @@ exceed the limit, and Excel cannot open files whose full path is longer than
 - `data/<mode>/references`: approved tax comparison workbooks.
 - `artifacts/<out>/generated`: per-run generation manifest and CSV inputs.
 - `artifacts/<out>/generator_output`: generated Excel inputs.
-- `artifacts/<out>/downloads/master_latest`: latest Vertex outputs, screenshots,
-  comparison reports, and run manifest, in one folder per file such as
-  `100005_Delhaize`. This folder is replaced on the next run in the same mode.
+- `artifacts/<out>/downloads/<YYYYMMDD_HHMMSS>`: one folder per run, holding the
+  run `manifest.json` and one folder per product code such as `100005`. Ahold and
+  Delhaize results share that code folder (`txt`, `excel`, `screenshots`,
+  `comparison`), with the legacy name in each file name. Earlier runs are kept;
+  delete old run folders according to your retention policy.
 - `artifacts/vertex_automation.log`: troubleshooting log.
 
-Archive results before starting another run. Do not edit approved workbooks
+Do not edit approved workbooks
 without approval. Logs, screenshots, workbooks, and manifests contain business
 information: keep them in an access-controlled location and share only with
 authorized support staff. Do not send passwords, `.env`, or browser profiles.

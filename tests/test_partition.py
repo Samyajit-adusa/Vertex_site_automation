@@ -156,7 +156,7 @@ def test_mode_config_defines_separate_folders_and_store_lists():
     bm, ecom = available["brick_and_mortar"], available["ecommerce"]
     assert (bm.store_list_sheet, ecom.store_list_sheet) == ("B&M Store List", "Prism Store List")
     assert bm.master_dir != ecom.master_dir and bm.artifact_dir != ecom.artifact_dir
-    assert bm.results_dir.is_relative_to(bm.artifact_dir)
+    assert bm.downloads_dir.is_relative_to(bm.artifact_dir)
     assert all(path.parent.name == "references" for path in bm.references.values())
     with pytest.raises(ValueError, match="Unknown mode"):
         modes.get_mode("wholesale")

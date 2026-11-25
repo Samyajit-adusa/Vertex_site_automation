@@ -67,7 +67,8 @@ Vertex/SharePoint policies and services were not tested or changed for this rele
   before entering credentials; HTTPS alone does not establish that a site is trusted.
 - Local artifacts, screenshots, approved workbooks, and manifests can expose
   business information. Use access-controlled storage and an approved retention
-  policy. Archive `master_latest` before another run replaces it.
+  policy. Each run keeps a new timestamped results folder, so delete old run
+  folders under `artifacts/<out>/downloads` according to that policy.
 - Configuration files are trusted local inputs and can redirect data paths.
   Keep the application folder writable only by the user and authorized administrators.
 - The optional developer HTTP API has no authentication and is not started or

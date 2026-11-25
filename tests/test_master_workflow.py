@@ -3,7 +3,7 @@ import gc
 import json
 import threading
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -100,16 +100,23 @@ class MasterWorkflowTests(unittest.TestCase):
 
     def test_sharepoint_disabled_keeps_workflow_local(self):
         def runner(input_path, **options):
-            for category in ("txt", "excel"):
+            outputs = []
+            for category, suffix in (("txt", ".txt"), ("excel", ".xlsx")):
                 folder = options["output_dir"] / category
-                folder.mkdir(parents=True)
-                (folder / f"result.{category}").write_text(input_path.name)
+                folder.mkdir(parents=True, exist_ok=True)
+                path = folder / f"{options['output_label']}_result{suffix}"
+                path.write_text(input_path.name)
+                outputs.append(path)
+            return {"screenshot": None, "outputs": outputs}
 
         def compare(results_dir, manifest, mode):
             manifest["comparison"] = {"status": "PASSED"}
             (results_dir / "manifest.json").write_text(json.dumps(manifest))
 
         mode = self.make_mode({}, key="brick_and_mortar", label="Brick & Mortar")
+        earlier = mode.downloads_dir / "20260101_000000" / "100005" / "excel" / "Ahold_result.xlsx"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text("earlier run")
         with patch.object(master.vertex, "ARTIFACT_DIR", self.root / "artifacts"), \
                 patch.object(master.vertex, "DOWNLOAD_DIR", self.root / "downloads"), \
                 patch.object(master.vertex, "setup_logging"), \
@@ -125,10 +132,14 @@ class MasterWorkflowTests(unittest.TestCase):
         upload.assert_not_called()
         comparison.assert_called_once()
         self.assertIs(comparison.call_args.args[2], mode)
-        self.assertEqual(result, mode.results_dir)
+        self.assertEqual(result.parent, mode.downloads_dir)
+        self.assertRegex(result.name, r"^\d{8}_\d{6}(_\d+)?$")
+        self.assertEqual(earlier.read_text(), "earlier run")
         self.assertTrue(result.is_relative_to(self.root / "artifacts" / "brick_and_mortar"))
         self.assertEqual(vertex_runner.call_count, 2)
         self.assertTrue(all(call.kwargs["partition"] == "sandbox" for call in vertex_runner.call_args_list))
+        self.assertEqual({call.kwargs["output_dir"] for call in vertex_runner.call_args_list}, {result / "100005"})
+        self.assertEqual({call.kwargs["output_label"] for call in vertex_runner.call_args_list}, {"Ahold", "Delhaize"})
         manifest = json.loads((result / "manifest.json").read_text())
         self.assertEqual(manifest["mode"], "brick_and_mortar")
         self.assertTrue(Path(manifest["generation_manifest"]).is_relative_to(mode.generated_dir))
@@ -137,7 +148,17 @@ class MasterWorkflowTests(unittest.TestCase):
         self.assertEqual(manifest["sharepoint"]["status"], "SKIPPED")
         self.assertEqual(manifest["comparison"]["status"], "PASSED")
         self.assertTrue(all(entry["status"] == "SUCCESS" for entry in manifest["files"]))
+        self.assertEqual({entry["legacy"] for entry in manifest["files"]}, {"Ahold", "Delhaize"})
         self.assertTrue(all(Path(output).is_file() for entry in manifest["files"] for output in entry["outputs"]))
+        self.assertEqual(sorted(path.name for path in (result / "100005" / "excel").iterdir()),
+                         ["Ahold_result.xlsx", "Delhaize_result.xlsx"])
+
+    def test_results_dir_never_reuses_a_timestamp(self):
+        mode = self.make_mode({})
+        moment = datetime(2026, 11, 25, 13, 8, 42)
+        first = master.create_results_dir(mode, moment)
+        second = master.create_results_dir(mode, moment)
+        self.assertEqual((first.name, second.name), ("20261125_130842", "20261125_130842_2"))
 
     def test_partial_generation_prevents_upload_inputs(self):
         with self.assertRaisesRegex(RuntimeError, "no uploads started"):
@@ -209,8 +230,8 @@ class MasterWorkflowTests(unittest.TestCase):
             source = txt / 'same-results.txt'
             source.write_text(f'legacy,value\n{path.stem},1\n')
             barrier.wait(timeout=10)
-            master.vertex.convert_to_excel(source, output)
-            return None
+            excel = master.vertex.convert_to_excel(source, output)
+            return {"screenshot": None, "outputs": [source, excel]}
         manifest = {}
         master.process_uploads(files, results, manifest, True, master.vertex.DEFAULT_PORTAL_OPTIONS,
                                parallel=True, runner=runner)
@@ -221,12 +242,39 @@ class MasterWorkflowTests(unittest.TestCase):
             self.assertEqual(workbook.active['A2'].value, path.stem)
             workbook.close()
 
-    def test_result_folders_use_short_code_and_legacy_names(self):
+    def test_parallel_legacies_share_code_folder_without_deleting_each_other(self):
+        barrier = threading.Barrier(2)
+        files = [self.root / "ATC_100005_Products_BCI_Ahold.csv", self.root / "ATC_100005_Products_BCI_Delhaize.csv"]
+        results = self.root / "shared"
+        results.mkdir()
+
+        def runner(path, **options):
+            output, label = options["output_dir"], options["output_label"]
+            txt = master.vertex.run_output_dir(output, "txt") / master.vertex.labelled_name("results.txt", label)
+            txt.write_text(f"legacy,value\n{label},1\n")
+            barrier.wait(timeout=10)
+            excel = master.vertex.convert_to_excel(txt, output)
+            return {"screenshot": None, "outputs": [txt, excel]}
+
+        manifest = {}
+        master.process_uploads(files, results, manifest, True, master.vertex.DEFAULT_PORTAL_OPTIONS,
+                               parallel=True, runner=runner)
+        folder = results / "100005"
+        self.assertEqual({entry["directory"] for entry in manifest["files"]}, {str(folder)})
+        self.assertEqual(sorted(path.name for path in (folder / "excel").iterdir()),
+                         ["Ahold_results.xlsx", "Delhaize_results.xlsx"])
+        for entry in manifest["files"]:
+            self.assertEqual(len(entry["outputs"]), 2)
+            self.assertTrue(all(entry["legacy"] in Path(output).name for output in entry["outputs"]))
+
+    def test_result_locations_group_legacies_by_code(self):
         files = [Path("ATC_100005_Other_Household_Products_BCI_Ahold.csv"),
                  Path("ATC_100005_Other_Household_Products_BCI_Delhaize.csv"), Path("custom.csv")]
-        self.assertEqual(master.result_folder_names(files), ["100005_Ahold", "100005_Delhaize", "custom"])
+        self.assertEqual(master.result_locations(files),
+                         [("100005", "Ahold"), ("100005", "Delhaize"), ("custom", None)])
         clashing = [Path("ATC_100005_A_Ahold.csv"), Path("ATC_100005_B_Ahold.csv")]
-        self.assertEqual(master.result_folder_names(clashing), ["ATC_100005_A_Ahold", "ATC_100005_B_Ahold"])
+        self.assertEqual(master.result_locations(clashing),
+                         [("ATC_100005_A_Ahold", None), ("ATC_100005_B_Ahold", None)])
 
     def test_parallel_failure_drains_active_work_and_skips_queued(self):
         barrier = threading.Barrier(2)
@@ -390,11 +438,14 @@ class MasterWorkflowTests(unittest.TestCase):
         calls = []
         def runner(path, **options):
             calls.append(path.name)
-            for name in ('txt', 'excel'):
+            outputs = []
+            for name, suffix in (('txt', '.txt'), ('excel', '.xlsx')):
                 folder = options['output_dir'] / name
                 folder.mkdir(parents=True)
-                (folder / 'result').write_text(path.name)
-            return None
+                output = folder / f'result{suffix}'
+                output.write_text(path.name)
+                outputs.append(output)
+            return {'screenshot': None, 'outputs': outputs}
         master.process_uploads(files, results, {}, True, master.vertex.DEFAULT_PORTAL_OPTIONS, runner=runner)
         self.assertEqual(calls, [path.name for path in files])
 

@@ -35,8 +35,9 @@ class Mode:
         return self.artifact_dir / "generated"
 
     @property
-    def results_dir(self) -> Path:
-        return self.artifact_dir / "downloads" / "master_latest"
+    def downloads_dir(self) -> Path:
+        """Parent of the timestamped run folders; earlier runs are kept."""
+        return self.artifact_dir / "downloads"
 
 
 def load_modes(path: str | Path = None) -> tuple[str, dict[str, Mode]]:

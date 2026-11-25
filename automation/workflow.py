@@ -191,22 +191,39 @@ def generate_upload_files(codes, document_date, config_path, run_dir, mode=None)
     return files
 
 
-def result_folder_names(files):
-    """Short per-file result folders such as '100005_Delhaize', so Windows paths stay under 260 characters.
-    Falls back to the full file name when the name has another shape or the short names would collide."""
-    names = []
+def result_locations(files):
+    """Product-code folder and legacy label for each file, e.g. ('100005', 'Delhaize').
+    Ahold and Delhaize share the code folder; their files keep the legacy in the name.
+    Falls back to one folder per file when names have another shape or would collide."""
+    locations = []
     for path in files:
         match = re.match(r"^ATC_(\d+)_.*_([A-Za-z]+)$", path.stem)
-        names.append(f"{match.group(1)}_{match.group(2)}" if match else path.stem)
-    return names if len(set(names)) == len(names) else [path.stem for path in files]
+        locations.append((match.group(1), match.group(2)) if match else (path.stem, None))
+    return locations if len(set(locations)) == len(locations) else [(path.stem, None) for path in files]
+
+
+def create_results_dir(mode, now=None):
+    """New timestamped run folder under the mode's downloads folder; earlier runs are never replaced."""
+    stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    for attempt in range(1, 100):
+        path = mode.downloads_dir / (stamp if attempt == 1 else f"{stamp}_{attempt}")
+        try:
+            path.mkdir(parents=True)
+            return path
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"Could not create a unique results folder for {stamp} in {mode.downloads_dir}")
 
 
 def process_uploads(files, results_dir, manifest, headless, portal_options, parallel=False, runner=None,
                     credentials=None, vertex_url=None, partition=None):
     runner = runner or vertex.run_workflow
     manifest_path = results_dir / "manifest.json"
-    folders = [results_dir / name for name in result_folder_names(files)]
-    entries = [{"input": str(path), "status": "PENDING", "directory": str(folder)} for path, folder in zip(files, folders)]
+    locations = result_locations(files)
+    folders = [results_dir / folder for folder, _ in locations]
+    entries = [{"input": str(path), "status": "PENDING", "directory": str(folder),
+                **({"legacy": label} if label else {})}
+               for path, folder, (_, label) in zip(files, folders, locations)]
     manifest["files"] = entries
     failures = []
 
@@ -222,14 +239,16 @@ def process_uploads(files, results_dir, manifest, headless, portal_options, para
         vertex.logger.info("Processing file %s/%s: %s", index + 1, len(files), csv_path.name)
         proof = runner(csv_path, headless=headless, pause_before_close=False,
                        portal_options=dict(portal_options), output_dir=destination, credentials=credentials,
-                       vertex_url=vertex_url, partition=partition)
-        outputs = []
-        for name in ("txt", "excel"):
-            folder = destination / name
-            if not folder.is_dir() or not any(folder.iterdir()):
+                       vertex_url=vertex_url, partition=partition, output_label=locations[index][1])
+        if not isinstance(proof, dict):
+            raise RuntimeError(f"Vertex runner returned no output list for {csv_path.name}")
+        outputs = [Path(path) for path in proof.get("outputs", [])]
+        for suffix, name in ((".txt", "text"), (".xlsx", "Excel")):
+            matches = [path for path in outputs if path.suffix.lower() == suffix]
+            if not matches or not all(path.is_file() and path.is_relative_to(destination) for path in matches):
                 raise RuntimeError(f"Missing {name} results for {csv_path.name}")
-            outputs.extend(str(path) for path in folder.iterdir())
-        return outputs, str(proof) if proof else None
+        screenshot = proof.get("screenshot")
+        return [str(path) for path in outputs], str(screenshot) if screenshot else None
 
     pending = iter(range(len(files)))
     active = {}
@@ -305,10 +324,11 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
     vertex.setup_logging()
     mode = vertex.resolve_mode(mode)
     config_path = config_path or GENERATOR_CONFIG
-    vertex.logger.info("Mode: %s (masters: %s; results: %s)", mode.label, mode.master_dir, mode.results_dir)
+    vertex.logger.info("Mode: %s (masters: %s; results: %s)", mode.label, mode.master_dir, mode.downloads_dir)
     portal_options = vertex.validate_portal_options(portal_options) if portal_options is not None else vertex.load_portal_options()
-    sharepoint_timestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
-    run_dir = mode.generated_dir / f"run_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
+    started = datetime.now()
+    sharepoint_timestamp = started.strftime("%Y_%m_%d_%H_%M_%S")
+    run_dir = mode.generated_dir / f"run_{started:%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
     files = generate_upload_files(codes, document_date, config_path, run_dir, mode)
     vertex.logger.info("Prepared %s CSV files. Generation manifest: %s", len(files), run_dir / "generation.json")
     vertex.logger.info("Upload plan (each file processed once): %s", ", ".join(path.name for path in files))
@@ -319,8 +339,8 @@ def run_master(codes, document_date=None, config_path=None, generate_only=False,
         raise RuntimeError(vertex.LOGIN_REQUIRED)
     vertex_url = vertex.validate_vertex_url(vertex_url) if vertex_url else vertex.load_vertex_url(mode)
     partition = vertex.validate_partition(partition) if partition else vertex.load_partition(mode)
-    results_dir = mode.results_dir
-    vertex.reset_dir(results_dir)
+    results_dir = create_results_dir(mode, started)
+    vertex.logger.info("Results folder for this run: %s", results_dir)
     manifest = {"generation_manifest": str(run_dir / "generation.json"), "mode": mode.key, "mode_label": mode.label,
                 "vertex_url": vertex_url, "partition": partition, "portal_options": portal_options, "parallel": parallel}
     if not sharepoint:
@@ -621,7 +641,8 @@ def launch_gui(args):
                     execution = "with up to two concurrent workers" if options[6] else "in sequence"
                     plan = f"Mode: {run_mode.label}\n\n{count} files will be processed once, {execution} ({layout})."
                     plan += f"\n\nVertex site: {vertex_url}\nVertex partition: {partition}\nVertex account: {credentials[0]}"
-                    plan += f"\n\nMasters: {run_mode.master_dir}\nResults: {run_mode.results_dir}"
+                    plan += (f"\n\nMasters: {run_mode.master_dir}\nResults: new timestamped folder in "
+                             f"{run_mode.downloads_dir} (earlier runs are kept)")
                     plan += "\n\nPortal options:\n" + "\n".join(options[5].values())
                     plan += "\n\nSharePoint: " + ("Enabled" if options[8] else "Skipped (local files only)")
                     self.log(plan)
@@ -668,8 +689,11 @@ def launch_gui(args):
                 events.put(("done", True, f"{message}: {result}", result, shot))
             except Exception as error:
                 vertex.logger.exception("Master workflow failed")
-                candidates = list(run_mode.results_dir.rglob("error.png"))
-                candidates = [path for path in candidates if path.stat().st_mtime >= started]
+                downloads = run_mode.downloads_dir
+                folders = [path for path in downloads.iterdir()
+                           if path.is_dir() and path.stat().st_mtime >= started] if downloads.is_dir() else []
+                candidates = [path for folder in folders for path in folder.rglob("*error.png")
+                              if path.stat().st_mtime >= started]
                 shot = max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
                 events.put(("done", False, str(error), None, shot))
 

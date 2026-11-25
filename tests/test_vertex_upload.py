@@ -72,12 +72,16 @@ def test_upload_proof_preserves_selected_file(browser, tmp_path, has_sort_attrib
         vertex.select_uploaded_file(page, file_path)
         assert page.get_by_role("radio", name="Name = target.csv").is_checked()
         sorts_before_proof = page.evaluate("window.sorts")
-        proof = vertex.capture_upload_proof(page, file_path, tmp_path / "screenshots")
+        earlier = tmp_path / "screenshots" / "Ahold_upload_20260101_000000.png"
+        earlier.parent.mkdir()
+        earlier.write_bytes(b"earlier")
+        proof = vertex.capture_upload_proof(page, file_path, tmp_path / "screenshots", "Delhaize")
 
         assert page.evaluate("window.sorts") == sorts_before_proof
         assert page.get_by_role("radio", name="Name = target.csv").is_checked()
         assert proof.is_file()
-        assert proof.name.startswith("upload_2")
+        assert proof.name.startswith("Delhaize_upload_2")
+        assert earlier.read_bytes() == b"earlier"
         vertex.save_selected_file(page, file_path)
         assert page.evaluate("window.savedFile") == file_path.name
         assert page.locator("#input-file-name").input_value() == file_path.name

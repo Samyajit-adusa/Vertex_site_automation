@@ -469,9 +469,31 @@ def reset_output_dir(name):
     return reset_dir(DOWNLOAD_DIR / name)
 
 
+def run_output_dir(output_dir, name):
+    """Subfolder of a run folder. It may hold another legacy's files, so it is never cleared."""
+    if output_dir is None:
+        return reset_output_dir(name)
+    directory = Path(output_dir) / name
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def labelled_name(name, label=None):
+    """Prefix the legacy unless the name already contains it, so shared folders keep files apart."""
+    return name if not label or label.lower() in Path(name).stem.lower() else f"{label}_{name}"
+
+
+def unused_path(path):
+    if path.exists():
+        raise RuntimeError(f"Refusing to overwrite an existing result file: {path}")
+    return path
+
+
 def convert_to_excel(txt_path, output_dir=None):
-    excel_dir = reset_dir(Path(output_dir) / "excel") if output_dir is not None else reset_output_dir("excel")
+    excel_dir = run_output_dir(output_dir, "excel")
     excel_path = excel_dir / f"{txt_path.stem}.xlsx"
+    if output_dir is not None:
+        unused_path(excel_path)
     workbook = Workbook()
     sheet = workbook.active
     with txt_path.open(newline="", encoding="utf-8-sig") as handle:
@@ -485,7 +507,7 @@ def convert_to_excel(txt_path, output_dir=None):
     return excel_path
 
 
-def download_task_output(page, task_id, output_dir=None):
+def download_task_output(page, task_id, output_dir=None, label=None):
     expect(task_detail_value(page, "Status")).to_have_text("Completed successfully")
     output = task_detail_value(page, "Output File Name")
     with page.expect_download(timeout=60000) as download_info:
@@ -494,12 +516,14 @@ def download_task_output(page, task_id, output_dir=None):
     failure = download.failure()
     if failure:
         raise RuntimeError(f"Output download failed: {failure}")
-    txt_dir = reset_dir(Path(output_dir) / "txt") if output_dir is not None else reset_output_dir("txt")
-    path = txt_dir / Path(download.suggested_filename).name
+    txt_dir = run_output_dir(output_dir, "txt")
+    path = txt_dir / labelled_name(Path(download.suggested_filename).name, label)
+    if output_dir is not None:
+        unused_path(path)
     download.save_as(path)
     logger.info("Downloaded task %s output: %s", task_id, path)
-    convert_to_excel(path, output_dir)
-    return path
+    excel_path = convert_to_excel(path, output_dir)
+    return path, excel_path
 
 
 def click_next_button(page):
@@ -509,7 +533,7 @@ def click_next_button(page):
     page.wait_for_load_state("networkidle")
 
 
-def capture_upload_proof(page, file_path, screenshot_dir=None):
+def capture_upload_proof(page, file_path, screenshot_dir=None, label=None):
     dialog = page.locator(".ant-modal").last
 
     row = dialog.locator("tbody tr", has=page.get_by_text(file_path.name, exact=True))
@@ -527,8 +551,13 @@ def capture_upload_proof(page, file_path, screenshot_dir=None):
     page.mouse.move(0, 0)
     page.wait_for_timeout(300)
     # A per-file folder already carries the file name; repeating it can exceed Windows' 260-character path limit.
-    name = "upload" if screenshot_dir is not None else f"upload_{file_path.stem}"
-    path = reset_dir(Path(screenshot_dir) if screenshot_dir is not None else SCREENSHOT_DIR) / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.png"
+    if screenshot_dir is None:
+        folder, name = reset_dir(SCREENSHOT_DIR), f"upload_{file_path.stem}"
+    else:
+        folder = Path(screenshot_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f"{label}_upload" if label else "upload"
+    path = folder / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.png"
     dialog.locator(".ant-modal-content").screenshot(path=path)
     logger.info("Saved upload proof screenshot: %s", path)
     return path
@@ -573,13 +602,15 @@ def connect_or_launch_browser(playwright, headless, cdp_url=CHROME_CDP_URL):
 
 
 def run_workflow(file_path, headless=HEADLESS, pause_before_close=False, portal_options=None, output_dir=None,
-                 credentials=None, vertex_url=None, partition=None):
+                 credentials=None, vertex_url=None, partition=None, output_label=None):
+    """Return the upload screenshot and the downloaded text and Excel outputs."""
     portal_options = validate_portal_options(portal_options) if portal_options is not None else load_portal_options()
     vertex_url = validate_vertex_url(vertex_url) if vertex_url else load_vertex_url()
     partition = validate_partition(partition) if partition else load_partition()
     vertex_host = urlsplit(vertex_url).hostname
     output_dir = Path(output_dir) if output_dir is not None else None
-    error_screenshot = output_dir / "error.png" if output_dir is not None else ERROR_SCREENSHOT
+    error_screenshot = (output_dir / labelled_name("error.png", output_label)
+                        if output_dir is not None else ERROR_SCREENSHOT)
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
     username, password = resolve_credentials(credentials)
@@ -625,17 +656,18 @@ def run_workflow(file_path, headless=HEADLESS, pause_before_close=False, portal_
             logger.info("Uploaded and verified %s.", file_path.name)
             select_uploaded_file(page, file_path)
             logger.info("Selected uploaded file row.")
-            proof = capture_upload_proof(page, file_path, output_dir / "screenshots" if output_dir is not None else None)
+            proof = capture_upload_proof(page, file_path, output_dir / "screenshots" if output_dir is not None else None,
+                                         output_label)
             save_selected_file(page, file_path)
             logger.info("Saved selection and verified Input File Name: %s", file_path.name)
             configure_batch_options(page, portal_options)
             run_reference = run_batch(page)
             task_id = open_submitted_task(page, run_reference)
             wait_for_task_success(page)
-            download_task_output(page, task_id, output_dir)
+            txt_path, excel_path = download_task_output(page, task_id, output_dir, output_label)
             if pause_before_close:
                 input("Press Enter to close the browser...")
-            return proof
+            return {"screenshot": proof, "outputs": [txt_path, excel_path]}
         except (PlaywrightError, RuntimeError, AssertionError) as e:
             if not page.is_closed():
                 page.screenshot(path=error_screenshot)

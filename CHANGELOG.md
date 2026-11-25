@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Keep earlier results: each run writes to a new `artifacts/<out>/downloads/<YYYYMMDD_HHMMSS>` folder instead of replacing `master_latest`.
+- Ahold and Delhaize results for a product code are combined in one `<code>` folder, with legacy-named files (for example `Ahold_error.png` and `Delhaize_upload_<time>.png`). Existing result files are never overwritten.
+- Update dependencies: Playwright 1.65.2, python-dotenv 1.2.4, pandas 3.1.1, FastAPI 0.165.0, Pydantic 2.14.4, pytest 9.2.0, certifi 2026.11.20, and pyinstaller-hooks-contrib 2026.10.
+- Update pinned GitHub Actions: checkout v7.0.1, setup-python v7.1.0, upload-artifact v7.0.2, and download-artifact v8.0.2.
+
 ## 1.1.0
 
 - Add Brick & Mortar (default) and eCommerce modes, configured in `config/modes.json`, with a GUI toggle and `--mode`.
