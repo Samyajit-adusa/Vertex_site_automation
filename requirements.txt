@@ -1,4 +1,4 @@
-playwright==1.65.2
+playwright==1.65.3
 python-dotenv==1.2.4
 customtkinter==6.0.0
 pillow==13.0.0
