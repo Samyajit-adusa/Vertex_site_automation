@@ -357,8 +357,9 @@ class MasterWorkflowTests(unittest.TestCase):
         store_list = workbook["B&M Store List"]
         store_list["E1"] = "Location Code"
         store_list["E2"] = "99999"
-        store_list.append(["01294", "Store #1", 2000, "CONNECTICUT", "99999"])
+        store_list.append(["01294", "Store #1294", 2000, "CONNECTICUT", "99999"])
         store_list.append(["aB12", "Store #1", 2000, "CONNECTICUT", "wrong"])
+        workbook["Ahold Tax Rates"].append([1294, "CT", 0.06])
         workbook.save(reference)
         workbook.close()
 
@@ -383,6 +384,7 @@ class MasterWorkflowTests(unittest.TestCase):
             headers = next(rows)
             by_doc = {row[0]: dict(zip(headers, row)) for row in rows}
             self.assertEqual(by_doc["01294-100005"]["Prism Store Number"], "01294")
+            self.assertEqual(by_doc["01294-100005"]["Store #"], 1294)
             self.assertIs(by_doc["01294-100005"]["Tax Rate Validation"], True)
             self.assertIs(by_doc["aB12-100005"]["Tax Rate Validation"], True)
             self.assertEqual(by_doc["99999-100005"]["Match Status"], master.validation.S_NO_PRISM)

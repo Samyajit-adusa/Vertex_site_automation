@@ -37,10 +37,12 @@ OUTPUT (in output/, one file per result file)
 
 LOGIC (per row)
     documentNumber  'PDZ-100005' or '01294-100005' -> Location Code + ATC # '100005'
-    Location Code   -> store list -> Location Name 'Stop & Shop #600' -> Store # 600
+    Location Code   -> store list -> numeric code '02604' is Store # 2604; otherwise
+                       Location Name 'Stop & Shop #600' -> Store # 600
     Store #         -> Ahold Tax Rates (Location) / Tax Rates (LOC) -> State
     State + ATC #   -> ATC Matrix -> Tax Plan (NH / VA / WV use the -AH / -DA column by legacy)
     Tax Plan        -> Ahold Tax Rates plan column for that store -> ADUSA Tax Rate (NT = 0)
+                       Cells with several plans ('2,3') use MULTI_PLAN_RULE ("first" by default)
     Tax Rate Validation = combinedRate (col I) == ADUSA Tax Rate (col W), compared at full precision
 
 Rates are written with the number format 0.0#### so 0.0635 displays as 0.0635, not 0.064.
@@ -129,6 +131,12 @@ STATUS_COL = "Match Status"
 
 LEGACY_SUFFIX = {"AHOLD": "AH", "DELHAIZE": "DA"}   # naming convention of split ATC Matrix columns
 NO_TAX_VALUES = {"NT"}
+
+# ATC Matrix cells with two plans, e.g. '2,3' or '1,3':
+#   "first" -> the first listed plan is the expected rate (matches every NC / VA / KY row
+#              and all but one SC row in the ATC 320002 Delhaize results)
+#   "any"   -> TRUE if the charged rate equals ANY listed plan (more lenient)
+MULTI_PLAN_RULE = "first"
 RATE_DECIMALS = 6                                   # full-precision comparison (0.0635 != 0.064)
 RATE_FORMAT = "0.0####"
 
@@ -312,7 +320,10 @@ class Reference:
         for _, r in p.iterrows():
             code = norm_text(r[c_code])
             if code and code not in self.prism:
-                self.prism[code] = {"store": store_from_name(r[c_name]),
+                # New template: a numeric Location Code is the store number itself (02604 -> 2604).
+                # Old template: letters (PDZ), so the number comes from Location Name (#600).
+                store = norm_key(code) if code.isdigit() else store_from_name(r[c_name])
+                self.prism[code] = {"store": store,
                                     "taxpayer": norm_key(r[c_tax]),
                                     "state_name": str(r[c_state]).strip().upper() if not is_blank(r[c_state]) else ""}
 
@@ -415,6 +426,7 @@ class Reference:
 
         plan = matrix_row[column]
         out[OUT_PLAN] = int(plan) if plan.isdigit() else plan
+        charged = to_number(charged)
 
         if plan in NO_TAX_VALUES:
             expected = 0.0
@@ -422,13 +434,27 @@ class Reference:
             out[STATUS_COL] = S_NO_RATES_LOC
             return out
         else:
-            expected = rate_row["plans"].get(norm_key(plan))
-            if expected is None:
+            # A matrix cell can hold one plan ('2') or several ('2,3', '1,3').
+            plans = [p for p in re.split(r"[,/&;]|OR", plan) if p]
+            rates = {p: rate_row["plans"].get(norm_key(p)) for p in plans}
+            defined = {p: r for p, r in rates.items() if r is not None}
+            if not defined:
                 out[STATUS_COL] = f"{S_NO_RATE} (plan {plan})"
                 return out
+            if len(plans) == 1:
+                expected = defined[plans[0]]
+            else:
+                if MULTI_PLAN_RULE == "any" and charged is not None:
+                    hit = next((p for p, r in defined.items()
+                                if round(charged, RATE_DECIMALS) == round(r, RATE_DECIMALS)), None)
+                    used = hit or next(iter(defined))
+                else:                                   # "first": the first listed plan with a rate
+                    used = next(iter(defined))
+                expected = defined[used]
+                notes.append(f"plan {used} used of {plan}")
+                note = "; ".join(notes)
         out[OUT_RATE] = expected
 
-        charged = to_number(charged)
         if charged is None:
             out[STATUS_COL] = S_NO_CHARGED
             return out
@@ -501,7 +527,11 @@ def process_result_file(path: Path, ref: Reference, ts: str, output_dir: Path | 
     drop = {norm_text(n) for n in DROP_COLUMNS}
     for c in sorted((c.column for c in ws[hr] if norm_text(c.value) in drop), reverse=True):
         ws.delete_cols(c)                         # right to left so positions don't shift
-    col_idx = {name: ensure_column(ws, hr, name) for name in OUT_COLUMNS + [STATUS_COL]}
+    # New template calls column S "Store Number" instead of "Prism Store Number"
+    headers = {norm_text(c.value) for c in ws[hr]}
+    alias = ({OUT_CODE: "Store Number"}
+             if norm_text(OUT_CODE) not in headers and norm_text("Store Number") in headers else {})
+    col_idx = {name: ensure_column(ws, hr, alias.get(name, name)) for name in OUT_COLUMNS + [STATUS_COL]}
     charged_idx = ensure_column(ws, hr, CHARGED_RATE_COL)
 
     for i, res in enumerate(results):

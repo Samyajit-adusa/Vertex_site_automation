@@ -106,3 +106,79 @@ def test_find_result_sheet_closes_workbook(tmp_path, monkeypatch, valid):
         for xls in opened:
             if xls not in closed:
                 original_close(xls)
+
+
+def make_reference(path, store_rows, atc_row, rate_rows):
+    workbook = Workbook()
+    stores = workbook.active
+    stores.title = "B&M Store List"
+    stores.append(["Location Code", "Location Name", "Taxpayer Code", "Main Division"])
+    for row in store_rows:
+        stores.append(row)
+    atc = workbook.create_sheet("ATC Matrix")
+    atc.append(["ATC #", *atc_row])
+    atc.append([100005, *atc_row.values()])
+    rates = workbook.create_sheet("Tax Rates")
+    rates.append(["LOC", "STATE", "T_RATE1", "T_RATE2", "T_RATE3"])
+    for row in rate_rows:
+        rates.append(row)
+    workbook.save(path)
+    workbook.close()
+    return comparison.Reference(path, "B&M Store List")
+
+
+def test_numeric_location_code_is_the_store_number(tmp_path):
+    ref = make_reference(tmp_path / "ref_Delhaize.xlsx",
+                         [["02604", "Food Lion Store 9999", 2010, "North Carolina"],
+                          ["PDZ", "Stop & Shop #600", 2000, "North Carolina"]],
+                         {"NC": "1"}, [[2604, "NC", 7, 2, 0], [600, "NC", 4.75, 2, 0]])
+
+    assert ref.prism["02604"]["store"] == "2604"
+    assert ref.prism["PDZ"]["store"] == "600"
+    result = ref.evaluate("02604-100005", 0.07)
+    assert (result["Store #"], result["Tax Rate Validation"], result["Match Status"]) == (2604, True, "OK")
+
+
+@pytest.mark.parametrize(("rule", "charged", "valid", "used"),
+                         [("first", 0.02, True, "2"), ("first", 0.03, False, "2"), ("any", 0.03, True, "3")])
+def test_multi_plan_matrix_cell(tmp_path, monkeypatch, rule, charged, valid, used):
+    monkeypatch.setattr(comparison, "MULTI_PLAN_RULE", rule)
+    ref = make_reference(tmp_path / "ref_Delhaize.xlsx", [["02604", "Store", 2010, "North Carolina"]],
+                         {"NC": "2,3"}, [[2604, "NC", 7, 2, 3]])
+
+    result = ref.evaluate("02604-100005", charged)
+
+    assert result["Tax Plan"] == "2,3"
+    assert result["Tax Rate Validation"] is valid
+    assert f"plan {used} used of 2,3" in result["Match Status"]
+
+
+def test_multi_plan_without_any_defined_rate_is_not_validated(tmp_path):
+    ref = make_reference(tmp_path / "ref_Delhaize.xlsx", [["02604", "Store", 2010, "North Carolina"]],
+                         {"NC": "4,5"}, [[2604, "NC", 7, 2, 3]])
+
+    result = ref.evaluate("02604-100005", 0.02)
+
+    assert result["Tax Rate Validation"] == "NOT VALIDATED"
+    assert result["Match Status"] == "TAX PLAN RATE NOT DEFINED FOR STORE (plan 4,5)"
+
+
+def test_store_number_header_is_reused_for_location_code(tmp_path):
+    ref = make_reference(tmp_path / "ref_Delhaize.xlsx", [["02604", "Store", 2010, "North Carolina"]],
+                         {"NC": "1"}, [[2604, "NC", 7, 2, 3]])
+    results = tmp_path / "results.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Results"
+    sheet.append(["documentNumber", "combinedRate", "X", "Store Number"])
+    sheet.append(["02604-100005", 0.07, None, None])
+    workbook.save(results)
+    workbook.close()
+
+    output = comparison.process_result_file(results, ref, "20261228_000000", tmp_path / "out")
+
+    with pd.ExcelFile(output) as xls:
+        table = pd.read_excel(xls, "Results", dtype=object)
+    assert "Prism Store Number" not in table.columns
+    assert table.loc[0, "Store Number"] == "02604"
+    assert table.loc[0, "Tax Rate Validation"] == True

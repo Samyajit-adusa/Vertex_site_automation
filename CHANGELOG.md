@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Comparison (from the updated ATC validation script): a numeric store-list Location Code (for example `02604`) is used directly as the store number; ATC Matrix cells with several plans (for example `2,3`) are validated using the first listed plan that has a rate (`MULTI_PLAN_RULE`); result sheets with a `Store Number` column reuse it instead of adding `Prism Store Number`.
+
 ## 1.2.0
 
 - Keep earlier results: each run writes to a new `artifacts/<out>/downloads/<YYYYMMDD_HHMMSS>` folder instead of replacing `master_latest`.
